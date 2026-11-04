@@ -433,6 +433,194 @@ It 'a file moved out of the glob its claim rests on is not followed' {
         Assert ($res.Out -match '(?m)^CLAIM no-evidence-match [0-9a-f]{12} java/A4: Every API controller') "a file that left its glob was followed: $($res.Out)"
     } finally { Drop $r }
 }
+It 'untracked tool output and framework backups are not recorded, so a fresh clone stops' {
+    $r = Fixture
+    $c = Join-Path ([IO.Path]::GetTempPath()) ('baseline-clone-' + [guid]::NewGuid())
+    try {
+        # A developer's own ng serve / ng test --code-coverage output, an update's skill backup and a killed
+        # record's write file, none of which the repository's ignore rules catch or a teammate's clone holds.
+        Put (Join-Path $r '.angular/cache/20.3.4/orders/angular-compiler.db') 'cache'
+        Put (Join-Path $r 'coverage/orders/index.html') 'coverage'
+        Put (Join-Path $r 'out-tsc/spec/app.spec.js') 'compiled spec'
+        Put (Join-Path $r 'tmp/notes.md') 'scratch'
+        Put (Join-Path $r 'dist/orders/main.js') 'build'
+        Put (Join-Path $r 'bazel-out/k8-fastbuild/bin/x.js') 'bazel'
+        Put (Join-Path $r '.nx/workspace-data/project-graph.json') 'nx'
+        Put (Join-Path $r 'web/node_modules/lib/index.js') 'package'
+        # Vitest browser mode's failure screenshots, beside the spec; the CLI's .gitignore lists them only from 20.3.3.
+        Put (Join-Path $r 'src/app/__screenshots__/app.spec.ts/renders-1.png') 'screenshot'
+        Put (Join-Path $r '.claude/framework-update-backup/skills/create-adr/SKILL.md') 'backup'
+        Put (Join-Path $r '.claude/bootstrap-baseline.tsv.tmp') "schema`t1`n"
+        Recorded $r
+        $state = [IO.File]::ReadAllText((Join-Path $r $stateRel))
+        Assert ($state -notmatch '(?m)^area\t(\.angular|coverage|out-tsc|tmp|dist|bazel-out|\.nx|web/node_modules|src/app/__screenshots__|\.claude/framework-update-backup|\.claude\t)') "machine-local output was recorded: $state"
+        G $r @('add', '--', $stateRel)
+        G $r @('commit', '-q', '-m', 'baseline')
+        G $r @('clone', '-q', $r, $c)
+        $res = Impact $c
+        ExitIs $res 0; Has $res 'CHANGED-AREAS 0'; Has $res 'RESULT stop'
+    } finally { Drop $r; Drop $c }
+}
+It 'a new uncommitted file in an application folder named like tool output still counts' {
+    $r = Fixture
+    try {
+        Recorded $r
+        Put (Join-Path $r 'src/Billing/tmp/InvoiceDraft.java') 'class InvoiceDraft {}'
+        $res = Impact $r
+        ExitIs $res 0
+        Has $res 'AREA src/Billing/tmp'
+        HasNot $res '(?m)^RESULT stop'
+    } finally { Drop $r }
+}
+It 'a baseline recorded under one core.autocrlf setting reports no drift under another, for LF blobs and CRLF blobs alike' {
+    # git hash-object runs the clean filter: a machine with core.autocrlf=true hashed a blob that holds CRLF as LF,
+    # and one with false hashed it as stored, so two teammates recorded different hashes for an unchanged file.
+    $r = Fixture
+    $c = Join-Path ([IO.Path]::GetTempPath()) ('baseline-eol-' + [guid]::NewGuid())
+    try {
+        G $r @('config', 'core.autocrlf', 'false')
+        Put (Join-Path $r 'src/Orders/Data/OrderRepository.java') "class OrderRepository {`n    void Save() {}`n}`n"
+        Put (Join-Path $r 'src/Orders/Api/ServiceRegistration.java') "final class ServiceRegistration {`r`n    static void addOrders() {}`r`n}`r`n"
+        G $r @('add', '-A'); G $r @('commit', '-q', '-m', 'sources with line endings')
+        Recorded $r
+        G $r @('add', '--', $stateRel); G $r @('commit', '-q', '-m', 'baseline')
+        # The same tree under another developer's setting.
+        G $r @('config', 'core.autocrlf', 'true')
+        $same = Impact $r
+        ExitIs $same 0; Has $same 'CHANGED-AREAS 0'; Has $same 'RESULT stop'
+        G $r @('config', 'core.autocrlf', 'false')
+        # A clone with core.autocrlf=true checks the LF blob out as CRLF, and holds the CRLF blob as it is.
+        G $r @('clone', '-q', '-c', 'core.autocrlf=true', $r, $c)
+        $lf = [IO.File]::ReadAllText((Join-Path $c 'src/Orders/Data/OrderRepository.java'))
+        Assert ($lf.Contains("`r`n")) 'the clone did not check the LF blob out as CRLF, so nothing was examined'
+        $clone = Impact $c
+        ExitIs $clone 0; Has $clone 'CHANGED-AREAS 0'; Has $clone 'RESULT stop'
+        # And the other way round: a baseline recorded in the CRLF clone is accepted by the first tree.
+        Recorded $c
+        [IO.File]::Copy((Join-Path $c $stateRel), (Join-Path $r $stateRel), $true)
+        $back = Impact $r
+        ExitIs $back 0; Has $back 'CHANGED-AREAS 0'; Has $back 'RESULT stop'
+    } finally { Drop $r; Drop $c }
+}
+function AsSchemaOne([string]$State) {
+    # The baseline an earlier release wrote for AllClaims: schema 1, one evidence row per matched file, '-' for a claim of absence.
+    $blob = @{}
+    foreach ($m in [regex]::Matches($State, '(?m)^file\t([^\t\n]+)\t([0-9a-f]{40})$')) { $blob[$m.Groups[1].Value] = $m.Groups[2].Value }
+    $expand = @{
+        'src/Orders/Data/OrderRepository.java'   = @('src/Orders/Data/OrderRepository.java')
+        'src/Orders/Api/ServiceRegistration.java' = @('src/Orders/Api/ServiceRegistration.java')
+        'src/Orders/Api/Controllers/*.java'      = @('src/Orders/Api/Controllers/OrdersController.java')
+        '**/Migrations/*.sql'                  = @()
+    }
+    $rows = foreach ($line in $State.Split("`n")) {
+        if (-not $line -or $line.StartsWith("file`t")) { continue }
+        if ($line -eq "schema`t2") { "schema`t1"; continue }
+        $f = $line.Split("`t")
+        if ($f[0] -eq 'evidence' -and $f.Count -eq 3) {
+            if ($expand[$f[2]].Count -eq 0) { "evidence`t$($f[1])`t$($f[2])`t-`t-" }
+            foreach ($path in $expand[$f[2]]) { "evidence`t$($f[1])`t$($f[2])`t$path`t$($blob[$path])" }
+            continue
+        }
+        $line
+    }
+    ($rows -join "`n") + "`n"
+}
+It 'claims sharing a glob record each matched file once, and an evidence row names its pattern only' {
+    $r = Fixture
+    try {
+        $extra = @(1..30 | ForEach-Object { "Module $_ follows the layered convention." })
+        Put (Join-Path $r 'AGENTS.md') (Agents (@($claimRepo, $claimDi, $claimCtl, $claimNoSql) + $extra))
+        $claims = @(AllClaims) + @($extra | ForEach-Object { Claim 'B1' 'scoped' $_ @('src/Orders/**/*.java') })
+        $res = Record $r $claims
+        ExitIs $res 0
+        $state = [IO.File]::ReadAllText((Join-Path $r $stateRel))
+        Assert ($state -match "(?m)^schema`t2$") "the record is not in the compact schema: $state"
+        $paths = @([regex]::Matches($state, '(?m)^file\t([^\t\n]+)\t[0-9a-f]{40}$') | ForEach-Object { $_.Groups[1].Value })
+        Assert ($paths.Count -eq 3) "expected the three matched .java files once each, got $($paths.Count): $($paths -join ', ')"
+        $ordered = [string[]]$paths.Clone(); [Array]::Sort($ordered, [StringComparer]::Ordinal)
+        Assert (($ordered -join "`n") -ceq ($paths -join "`n")) "file rows are not in ordinal order: $($paths -join ', ')"
+        $narrow = [regex]::Matches($state, '(?m)^evidence\t[0-9a-f]{12}\t[^\t\n]+$').Count
+        Assert ($narrow -eq 34) "expected one pattern-only evidence row per claim and pattern (34), got $narrow"
+        Assert ($state -notmatch '(?m)^evidence\t[0-9a-f]{12}\t[^\t\n]+\t') 'an evidence row still lists a path'
+        $after = Impact $r
+        ExitIs $after 0; Has $after 'CHANGED-AREAS 0'; Has $after 'RESULT stop'
+    } finally { Drop $r }
+}
+It 'a baseline in the previous schema is still read, and the next record rewrites it' {
+    $r = Fixture
+    try {
+        Recorded $r
+        $state = Join-Path $r $stateRel
+        Put $state (AsSchemaOne ([IO.File]::ReadAllText($state)))
+        Assert ([IO.File]::ReadAllText($state) -match "(?m)^evidence`t[0-9a-f]{12}`tsrc/Orders/Data/OrderRepository\.java`tsrc/Orders/Data/OrderRepository\.java`t[0-9a-f]{40}$") 'the helper did not write a per-file evidence row'
+        $same = Impact $r
+        ExitIs $same 0; Has $same 'CHANGED-AREAS 0'; Has $same 'RESULT stop'
+        Put (Join-Path $r 'src/Orders/Api/ServiceRegistration.java') 'final class ServiceRegistration { static void addOrders() {} }'
+        $drift = Impact $r
+        ExitIs $drift 0; Has $drift 'AREA src/Orders/Api'
+        Assert ($drift.Out -match '(?m)^CLAIM changed-evidence [0-9a-f]{12} java/A3: ') "the old baseline missed the changed file: $($drift.Out)"
+        $res = Record $r @()
+        ExitIs $res 0; Has $res 'RECORDED claims=4 carried=4 unclaimed=0 profiles=java'
+        Assert ([IO.File]::ReadAllText($state) -match "(?m)^schema`t2$") 'the next record did not rewrite the baseline in the current schema'
+        $after = Impact $r
+        ExitIs $after 0; Has $after 'CHANGED-AREAS 0'
+        Assert ($after.Out -match '(?m)^CLAIM changed-evidence [0-9a-f]{12} java/A3: ') "carrying the claim forward marked it verified: $($after.Out)"
+    } finally { Drop $r }
+}
+It 'record writes an unlisted claim as its pattern alone when its files are unchanged, and keeps its recorded hashes when they changed' {
+    $r = Fixture
+    try {
+        Recorded $r
+        $first = [IO.File]::ReadAllText((Join-Path $r $stateRel))
+        $was = [regex]::Match($first, '(?m)^file\tsrc/Orders/Api/ServiceRegistration\.java\t([0-9a-f]{40})$').Groups[1].Value
+        Assert ($was.Length -eq 40) "the first record has no file row for the registration file: $first"
+        Put (Join-Path $r 'src/Orders/Api/ServiceRegistration.java') 'final class ServiceRegistration { static void addOrders() {} }'
+        G $r @('commit', '-q', '-am', 'change registration')
+        $res = Record $r @((Claim 'A2' 'scoped' $claimRepo @('src/Orders/Data/OrderRepository.java')))
+        ExitIs $res 0; Has $res 'RECORDED claims=4 carried=3 unclaimed=0 profiles=java'
+        $state = [IO.File]::ReadAllText((Join-Path $r $stateRel))
+        Assert ($state -match "(?m)^evidence`t[0-9a-f]{12}`tsrc/Orders/Api/ServiceRegistration\.java`tsrc/Orders/Api/ServiceRegistration\.java`t$was$") "the changed claim lost its recorded hash: $state"
+        Assert ($state -notmatch '(?m)^file\tsrc/Orders/Api/ServiceRegistration\.java\t') "the changed file was listed under its new hash: $state"
+        $narrow = [regex]::Matches($state, '(?m)^evidence\t[0-9a-f]{12}\t[^\t\n]+$').Count
+        Assert ($narrow -eq 3) "expected the listed, universal and absence claims as pattern-only rows (3), got $narrow"
+    } finally { Drop $r }
+}
+It 'file rows lost from a baseline read as changed evidence, never as no drift' {
+    $r = Fixture
+    try {
+        Recorded $r
+        $state = Join-Path $r $stateRel
+        $kept = @([IO.File]::ReadAllText($state).Split("`n") | Where-Object { $_ -notlike "file`t*" })
+        Put $state (($kept -join "`n"))
+        $res = Impact $r
+        ExitIs $res 0
+        HasNot $res '(?m)^RESULT stop'
+        Has $res 'PROFILE java full affected=3/4 (75%) reason=threshold'
+    } finally { Drop $r }
+}
+# In the field a stray zero-byte .java (git's empty blob) sat in a claim's evidence, and the team noticed it only by reading the baseline.
+It 'record names a zero-byte file a claim matched and leaves it out of the evidence, which reads it again once it has content' {
+    $r = Fixture
+    try {
+        Put (Join-Path $r 'src/Orders/Api/Controllers/Empty.java') ''
+        G $r @('add', '-A'); G $r @('commit', '-q', '-m', 'empty file')
+        $res = Record $r
+        ExitIs $res 0
+        Has $res 'EMPTY src/Orders/Api/Controllers/Empty.java'
+        Assert ($res.Out.IndexOf('EMPTY ') -lt $res.Out.IndexOf('RECORDED ')) "the EMPTY line does not come before the RECORDED line: $($res.Out)"
+        $state = [IO.File]::ReadAllText((Join-Path $r $stateRel))
+        Assert ($state -notmatch "(?m)^(file|evidence)\t[^\n]*Empty\.java") "the baseline still rests on the zero-byte file: $state"
+        $same = Impact $r
+        ExitIs $same 0; Has $same 'RESULT stop'
+        $only = Record $r @((Claim 'A2' 'scoped' $claimRepo @('src/Orders/Api/Controllers/Empty.java')))
+        ExitIs $only 1
+        Assert ($only.Out -match 'INVALID: .*Empty\.java.* matches only zero-byte files') "evidence resting on a zero-byte file alone was accepted: $($only.Out)"
+        Put (Join-Path $r 'src/Orders/Api/Controllers/Empty.java') 'class EmptyController extends ApiControllerBase {}'
+        $grown = Impact $r
+        ExitIs $grown 0
+        Assert ($grown.Out -match '(?m)^CLAIM changed-evidence [0-9a-f]{12} java/A4: Every API controller') "the file that gained content did not mark its universal claim: $($grown.Out)"
+    } finally { Drop $r }
+}
 It 'a corrupt baseline asks for a full run' {
     $r = Fixture
     try {
@@ -467,6 +655,80 @@ It 'an unknown mode is refused as invalid' {
         $res = RunArg $baselinePs @('-Mode', 'Guess', '-Root', $r)
         ExitIs $res 1
         Assert ($res.Out -match 'INVALID: ') "no invalid message: $($res.Out)"
+    } finally { Drop $r }
+}
+function CultureRecord([string]$Root, [string]$Culture, [string]$Probe, [switch]$CoreOnly) {
+    # Runs Record on this thread under a culture whose ICU rules differ from invariant. Exit 3 from the wrapper means
+    # the probe did not behave as that culture should, so nothing was examined.
+    $claims = ClaimsFile (AllClaims)
+    $wrapper = Join-Path ([IO.Path]::GetTempPath()) ('baseline-culture-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    try {
+        Put $wrapper ("[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('$Culture')`n" +
+            "if (-not ($Probe)) { exit 3 }`n".Replace("if (-not", $(if ($CoreOnly) { "if (`$PSVersionTable.PSEdition -eq 'Core' -and -not" } else { "if (-not" })) +
+            "& '" + $baselinePs.Replace("'", "''") + "' -Mode Record -Root '" + $Root.Replace("'", "''") + "' -ClaimsPath '" + $claims.Replace("'", "''") + "'`n" +
+            "exit `$LASTEXITCODE`n")
+        RunArg $wrapper @()
+    } finally { Remove-Item -LiteralPath $wrapper, $claims -Force -ErrorAction SilentlyContinue }
+}
+It 'record works under th-TH, where the culture-sensitive LastIndexOf of a slash is the string length' {
+    $r = Fixture
+    try {
+        $res = CultureRecord $r 'th-TH' "'a/b/c'.LastIndexOf('/') -eq 5" -CoreOnly
+        Assert ($res.Exit -ne 3) 'th-TH did not take in the wrapper, so nothing was examined'
+        ExitIs $res 0
+    } finally { Drop $r }
+}
+It 'record writes the recorded date in the Gregorian calendar whatever the culture' {
+    $r = Fixture
+    try {
+        $res = CultureRecord $r 'ar-SA' "[DateTime]::new(2026,10,23).ToString('yyyy') -ne '2026'"
+        Assert ($res.Exit -ne 3) 'ar-SA did not take in the wrapper, so nothing was examined'
+        ExitIs $res 0
+        $line = @([IO.File]::ReadAllLines((Join-Path $r $stateRel)) | Where-Object { $_ -like "recorded`t*" })[0]
+        Assert ($line -match "^recorded`t20\d\d-\d\d-\d\d$") "recorded line is not a Gregorian date: $line"
+    } finally { Drop $r }
+}
+It 'a root with a trailing backslash is the same root' {
+    $r = Fixture
+    try {
+        $file = ClaimsFile (AllClaims)
+        try { $res = RunArg $baselinePs @('-Mode', 'Record', '-Root', ($r + '\'), '-ClaimsPath', $file) } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+        ExitIs $res 0
+        $after = RunArg $baselinePs @('-Mode', 'Impact', '-Root', ($r + '\'))
+        ExitIs $after 0; Has $after 'RESULT stop'
+    } finally { Drop $r }
+}
+It 'git refusing to open one file of a large tree is reported with git''s own message' {
+    $r = Fixture
+    $held = $null
+    try {
+        $dir = Join-Path $r 'many'
+        [IO.Directory]::CreateDirectory($dir) | Out-Null
+        $pad = 'x' * 120
+        for ($i = 0; $i -lt 1200; $i++) { [IO.File]::WriteAllText((Join-Path $dir ('b{0:D5}-{1}.txt' -f $i, $pad)), 'x') }
+        $first = Join-Path $dir ('a-held-' + $pad + '.txt')
+        [IO.File]::WriteAllText($first, 'held')
+        $held = [IO.File]::Open($first, 'Open', 'ReadWrite', 'None')
+        $res = Record $r
+        ExitIs $res 2
+        Assert ($res.Out -match 'a-held-') "the message does not name the held file: $($res.Out)"
+        Assert ($res.Out -notmatch 'pipe') "git's error was replaced by a pipe failure: $($res.Out)"
+    } finally { if ($held) { $held.Dispose() }; Drop $r }
+}
+It 'a copied UNCLAIMED statement keeps its em dash on a legacy code page console' {
+    $r = Fixture
+    try {
+        $adr = 'ADR-001 — Orders keep one aggregate per request — 2026-09-27'
+        Put (Join-Path $r 'AGENTS.md') ((Agents @($claimRepo, $claimDi, $claimCtl, $claimNoSql)) + "`n## Architecture Decisions`n`n- $adr`n")
+        $file = ClaimsFile (AllClaims)
+        $out = Join-Path ([IO.Path]::GetTempPath()) ('baseline-bytes-' + [guid]::NewGuid().ToString('N') + '.bin')
+        try {
+            $q = '"'
+            $cmd = "set PSModulePath=&& chcp 437 >nul && $q$(Get-PsExe)$q -NoProfile -ExecutionPolicy Bypass -File $q$baselinePs$q -Mode Record -Root $q$r$q -ClaimsPath $q$file$q > $q$out$q"
+            $null = & cmd.exe /d /c $cmd
+            $text = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($out))
+            Assert ($text.Contains("UNCLAIMED $adr")) "the console wrote the statement through the code page, not UTF-8: $text"
+        } finally { Remove-Item -LiteralPath $file, $out -Force -ErrorAction SilentlyContinue }
     } finally { Drop $r }
 }
 exit (Write-TestSummary 'BootstrapBaseline.Tests')

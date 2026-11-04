@@ -9,7 +9,7 @@ You execute exactly one bootstrap analysis pass defined in `.claude/commands/boo
 
 ## Process
 
-1. Read `.claude/commands/bootstrap.md`. Locate the caller's selected profile/pass heading; for shared A8, locate `### A8:` bounded repository-knowledge discovery.
+1. Read only the parts of `.claude/commands/bootstrap.md` your pass needs, not the whole file. Grep it for its heading lines, then Read (offset and limit) just the `## Pre-flight checks` section and the caller's selected pass section, each from its heading to the next heading of the same or a higher level: the Java `### A1:`–`### A7:` heading, or for shared A8 its `### A8:` bounded repository-knowledge discovery heading. The parent has already run the pre-flight checks: read them for the exclusions and boundaries your pass must respect and do not repeat their steps; synthesis and artifact generation belong to the parent.
 2. Read its checklist and answer it against this codebase.
 3. Use `Glob` to enumerate relevant source files for profile passes. For Java use `*.java` for code passes and `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, `gradle/libs.versions.toml`, `application*.yml`, `application*.yaml`, `application*.properties` for build/quality passes. When the caller names a scope (`/rebootstrap`'s changed areas and rechecked claims), enumerate only that scope and read outside it only to resolve what a scoped file depends on. Bound profile passes to ~50 files; if larger, sample the most recently changed via `git log`. Shared A8 instead inventories repository areas then makes finite semantic reads as specified below.
 4. Read selected files and compile findings.
@@ -24,6 +24,7 @@ The Java `A7` (Financial Domain Invariants) applies only when the codebase shows
 `shared A8` runs once in every profiled repo—there is no gate. It inventories accessible first-party tracked source, configuration, migrations, orchestration, tests, and authoritative project documentation across the repository before reading selected semantic slices. A profile label is neither an inventory boundary nor permission to cross an access boundary. Classify generated, vendored, framework-owned, inaccessible, and external material; consider untracked source only with explicit uncommitted provenance; never capture secrets.
 
 - Inventory broadly, then read finitely. Filename/path clusters are leads, not eligibility gates. Select quiet, atypical, unique, helper-derived, and conflicting-scope evidence through entrypoints, dependencies, callers/callees, tests, configuration, producers/consumers, and exceptions. One decisive implementation can support a scoped fact; repeated implementations or usage do not prove intended policy or correctness. Existing generated knowledge may guide source reads but is not independent corroboration. Read at most 40 distinct content files and follow at most two additional dependency hops per selected seed. Inventory does not consume the content-read budget.
+- Count repeated operations. When the same change touches the same set of file roles every time (for example a type, the line that registers it, its configuration, and its test), grep or read every instance and return each operation with three or more instances as `Kind: evidenced operation` with its `Instances` field, even when it looks routine, uniform, or already behind a shared seam. Skill eligibility, debt routing, and the one-line Conventions alternative are the parent's decisions in 3a-bis.
 - Keep uncertainty visible. Track visited sources, stop cycles, record actual reads, and leave inaccessible or unresolved dependencies unresolved with the next useful source. Budget exhaustion is partial coverage with a bounded continuation, never "nothing found" or exhaustive coverage.
 - Preserve declined operations. Read `LEARNINGS.md` first; reconsider a matching `## Declined recipe:` only when changed evidence is named.
 - This worker is read-only. It never writes or captures project knowledge.
@@ -63,6 +64,7 @@ the files named; `universal` is an "all X do Y" finding (name the glob covering 
 #### <short fact or operation name>
 - **Kind**: scoped fact | evidenced operation
 - **Claim / operation**: <the actual scoped claim, or ordered evidenced steps; mark unresolved portions explicitly>
+- **Instances** (operation only): <every distinct consumer-authored instance path seen; the non-obvious repository-specific step; where instances diverge>
 - **Selection reason**: <why this quiet/atypical/common slice was chosen>
 - **Scope**: <applicability and explicit non-applicability>
 - **Evidence**: <repository-relative path(s) and symbol(s); revision when available>

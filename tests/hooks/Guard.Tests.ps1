@@ -35,6 +35,372 @@ foreach ($case in $selectedCases) {
         }
     }
 }
+
+# apply_patch: each case's patch is sent in the stdin Copilot captured for an apply_patch call
+# (fixtures/guard-patch-cases.ps1). A block is exit 2 for the .claude/settings.json copy, whose
+# tool_name is Edit, and a JSON deny for every other shape. The reason must name each file the
+# patch writes a blocked line to, and no file it writes cleanly.
+. (Join-Path $PSScriptRoot 'fixtures\guard-patch-cases.ps1')
+$selectedPatchCases = @($GuardPatchCases)
+if ($env:GUARD_TEST_POLICY) { $selectedPatchCases = @($GuardPatchCases | Where-Object { $_.policy -eq $env:GUARD_TEST_POLICY }) }
+foreach ($case in $selectedPatchCases) {
+    $shapes = if ($case.shapes) { @($case.shapes) } else { @('hooks.json') }
+    foreach ($shape in $shapes) {
+        $evt = New-PatchEvent $shape $case.p
+        $expected = if (-not $case.block) { 'ALLOW' } elseif ($shape -eq '.claude/settings.json') { 'BLOCK' } else { 'DENY' }
+        It "guard $expected (apply_patch, $shape): $($case.n)" {
+            $rps = Invoke-Hook $guardPs $evt
+            Assert-Decision $rps $expected $case.n
+            $reason = if ($rps.Exit -eq 2) { [string]$rps.Err } elseif ($rps.Out) { [string]($rps.Out | ConvertFrom-Json).permissionDecisionReason } else { '' }
+            foreach ($name in @($case.names)) { if ($name) { Assert ($reason.Contains("Blocked write to $name")) "$($case.n): the reason does not name $name -- $reason" } }
+            foreach ($name in @($case.notNames)) { if ($name) { Assert (-not $reason.Contains($name)) "$($case.n): the reason names $name, which the patch writes cleanly -- $reason" } }
+        }
+    }
+}
+It 'guard ALLOW (Copilot): an unrelated tool call is not read as a patch' {
+    $evt = @{ toolName = 'powershell'; toolArgs = @{ command = 'git status'; description = 'Show the working tree status' } } | ConvertTo-Json -Compress -Depth 6
+    Assert-Decision (Invoke-Hook $guardPs $evt) 'ALLOW' 'powershell tool'
+}
+# Claude Code's NotebookEdit, as Claude Code 2.1.312 sent it (2026-11-04): the notebook in notebook_path, the cell's
+# new text in new_source, edit_mode replace or insert (insert adds cell_type). A delete removes the cell and writes
+# no source, so its new_source is not read: refusing it would keep a leaked key in the notebook.
+It 'guard BLOCK (Claude NotebookEdit): a key-shaped cell source on replace and insert; a clean cell and a delete pass' {
+    $keyShaped = 'AKIA' + '1234567890ABCDEF'   # assembled at run time, as the outgoing-commit guard asks
+    $notebook = 'analysis\x.ipynb'
+    $cells = @(
+        @{ mode = 'replace'; source = "aws_key = '$keyShaped'"; expected = 'BLOCK' }
+        @{ mode = 'insert';  source = "aws_key = '$keyShaped'"; expected = 'BLOCK'; type = 'code' }
+        @{ mode = 'replace'; source = 'print(1)';               expected = 'ALLOW' }
+        @{ mode = 'delete';  source = "aws_key = '$keyShaped'"; expected = 'ALLOW' }
+    )
+    foreach ($cell in $cells) {
+        $in = [ordered]@{ notebook_path = $notebook; cell_id = 'c0a1b2c3'; new_source = $cell.source; edit_mode = $cell.mode }
+        if ($cell.type) { $in.cell_type = $cell.type }
+        $r = Invoke-Hook $guardPs (@{ tool_name = 'NotebookEdit'; tool_input = $in } | ConvertTo-Json -Compress -Depth 6)
+        Assert-Decision $r $cell.expected "NotebookEdit $($cell.mode) of '$($cell.source)'"
+        if ($cell.expected -eq 'BLOCK') {
+            Assert (([string]$r.Err).Contains("Blocked write to ${notebook}: it contains an AWS access key id")) "NotebookEdit $($cell.mode): the reason does not name the notebook and the key -- $($r.Err)"
+        }
+    }
+}
+It 'guard DENY (Copilot): a create whose text carries a patch is checked as that create' {
+    $evt = New-CopilotEvent 'src\Foo.java' "*** Begin Patch`n*** Add File: notes.txt`n+x`n*** End Patch`nint x = compute(); // NOSONAR"
+    Assert-Decision (Invoke-Hook $guardPs $evt) 'DENY' 'create carrying patch text'
+}
+
+# --- Credential names match whatever the culture: tr-TR folds "I" to a dotless i (U+0131) ---
+It 'guard BLOCK (Claude) and DENY (Copilot) under tr-TR: credential literals under API_KEY, CONNECTIONSTRING and CONNECTIONSTRINGS' {
+    # The guard runs inside a wrapper that sets tr-TR first; exit 3 means that culture's regex casing did not take, so nothing was examined.
+    $wrapper = Join-Path ([IO.Path]::GetTempPath()) ('guard-tr-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $text = "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('tr-TR')`n" +
+        "if ([regex]::IsMatch('I', 'i', 'IgnoreCase')) { exit 3 }`n& '" + $guardPs.Replace("'", "''") + "'`nexit `$LASTEXITCODE`n"
+    [IO.File]::WriteAllText($wrapper, $text, (New-Object System.Text.UTF8Encoding($true)))
+    $value = 'Zq8v' + 'R2mK4tW7xN'   # assembled at run time, as the outgoing-commit guard asks
+    $writes = @(
+        @{ f = 'src/main/java/Client.java'; c = "static final String API_KEY = `"$value`";" }
+        @{ f = 'src/main/java/Db.java'; c = "static final String CONNECTIONSTRING = `"Server=db;User Id=app;Password=$value;`";" }
+        @{ f = 'src/Api/appsettings.json'; c = "{ `"CONNECTIONSTRINGS`": { `"Main`": `"Server=db;User Id=app;Password=$value;`" } }" }
+    )
+    try {
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $write.f $write.c } else { New-CopilotEvent $write.f $write.c }
+                $r = Invoke-Hook $wrapper $evt
+                Assert ($r.Exit -ne 3) 'tr-TR did not take in the wrapper (exit 3), so nothing was examined'
+                Assert-Decision $r $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "tr-TR, $surface, $($write.f)"
+                $reason = if ($r.Exit -eq 2) { [string]$r.Err } else { [string]($r.Out | ConvertFrom-Json).permissionDecisionReason }
+                Assert ($reason.Contains('hardcoded credential literal')) "tr-TR, $surface, $($write.f): blocked for another reason -- $reason"
+            }
+        }
+    } finally { Remove-Item -LiteralPath $wrapper -Force -ErrorAction SilentlyContinue }
+}
+# tr-TR upper-cases i to a dotted capital I (U+0130) and lower-cases I to a dotless i (U+0131); a key name cased that way is still the key.
+It 'guard BLOCK (Claude) and DENY (Copilot) under tr-TR: credential literals under key names in Turkish casing (dotted capital I, dotless small i)' {
+    $wrapper = Join-Path ([IO.Path]::GetTempPath()) ('guard-tr-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $text = "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('tr-TR')`n" +
+        "if ([regex]::IsMatch('I', 'i', 'IgnoreCase')) { exit 3 }`n& '" + $guardPs.Replace("'", "''") + "'`nexit `$LASTEXITCODE`n"
+    [IO.File]::WriteAllText($wrapper, $text, (New-Object System.Text.UTF8Encoding($true)))
+    $value = 'Zq8v' + 'R2mK4tW7xN'   # assembled at run time, as the outgoing-commit guard asks
+    $dotted = [string][char]0x0130; $dotless = [string][char]0x0131
+    $writes = @(
+        @{ n = 'AP(U+0130)_KEY';                  f = 'src/main/java/Client.java'; c = "static final String AP${dotted}_KEY = `"$value`";" }
+        @{ n = 'ap(U+0131)_key';                  f = '.env.local.json'; c = "{ `"ap${dotless}_key`": `"$value`" }" }
+        @{ n = 'CONNECT(U+0130)ONSTR(U+0130)NG';  f = 'src/main/java/Db.java'; c = "static final String CONNECT${dotted}ONSTR${dotted}NG = `"Server=db;User Id=app;Password=$value;`";" }
+        @{ n = 'connect(U+0131)onstr(U+0131)ng';  f = 'src/main/java/Db.java'; c = "String connect${dotless}onstr${dotless}ng = `"Server=db;User Id=app;Password=$value;`";" }
+        @{ n = 'CONNECT(U+0130)ONSTR(U+0130)NGS'; f = 'src/Api/appsettings.json'; c = "{ `"CONNECT${dotted}ONSTR${dotted}NGS`": { `"Main`": `"Server=db;User Id=app;Password=$value;`" } }" }
+        @{ n = 'connect(U+0131)onstr(U+0131)ngs'; f = 'src/Api/appsettings.json'; c = "{ `"connect${dotless}onstr${dotless}ngs`": { `"Main`": `"Server=db;User Id=app;Password=$value;`" } }" }
+    )
+    try {
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $write.f $write.c } else { New-CopilotEvent $write.f $write.c }
+                $r = Invoke-Hook $wrapper $evt
+                Assert ($r.Exit -ne 3) 'tr-TR did not take in the wrapper (exit 3), so nothing was examined'
+                Assert-Decision $r $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "tr-TR, $surface, $($write.n)"
+                $reason = if ($r.Exit -eq 2) { [string]$r.Err } else { [string]($r.Out | ConvertFrom-Json).permissionDecisionReason }
+                Assert ($reason.Contains('hardcoded credential literal')) "tr-TR, $surface, $($write.n): blocked for another reason -- $reason"
+            }
+        }
+    } finally { Remove-Item -LiteralPath $wrapper -Force -ErrorAction SilentlyContinue }
+}
+# Spring configuration holds the value unquoted, so its own check reads the key name: under tr-TR it must match too.
+It 'guard BLOCK (Claude) and DENY (Copilot) under tr-TR: unquoted Spring credentials under API_KEY and its Turkish casings' {
+    $wrapper = Join-Path ([IO.Path]::GetTempPath()) ('guard-tr-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $text = "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('tr-TR')`n" +
+        "if ([regex]::IsMatch('I', 'i', 'IgnoreCase')) { exit 3 }`n& '" + $guardPs.Replace("'", "''") + "'`nexit `$LASTEXITCODE`n"
+    [IO.File]::WriteAllText($wrapper, $text, (New-Object System.Text.UTF8Encoding($true)))
+    $value = 'Zq8v' + 'R2mK4tW7xN'   # assembled at run time, as the outgoing-commit guard asks
+    $dotted = [string][char]0x0130; $dotless = [string][char]0x0131
+    $writes = @(
+        @{ n = 'APP_API_KEY';     f = 'src/main/resources/application.properties'; c = "app.API_KEY=$value" }
+        @{ n = 'AP(U+0130)_KEY';  f = 'src/main/resources/application.properties'; c = "AP${dotted}_KEY=$value" }
+        @{ n = 'ap(U+0131)-key';  f = 'src/main/resources/application-prod.yml';   c = "app:`n  ap${dotless}-key: $value" }
+    )
+    try {
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $write.f $write.c } else { New-CopilotEvent $write.f $write.c }
+                $r = Invoke-Hook $wrapper $evt
+                Assert ($r.Exit -ne 3) 'tr-TR did not take in the wrapper (exit 3), so nothing was examined'
+                Assert-Decision $r $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "tr-TR, $surface, $($write.n)"
+                $reason = if ($r.Exit -eq 2) { [string]$r.Err } else { [string]($r.Out | ConvertFrom-Json).permissionDecisionReason }
+                Assert ($reason.Contains('Spring configuration')) "tr-TR, $surface, $($write.n): blocked for another reason -- $reason"
+            }
+        }
+    } finally { Remove-Item -LiteralPath $wrapper -Force -ErrorAction SilentlyContinue }
+}
+
+# --- The test/sample exemption reads the written path under the repository the hook belongs to ---
+# A checkout that itself sits under folders named Development, test or samples must keep the credential
+# check on its source files and the exemption on its own tests. The case table above sends paths that lie
+# outside the repository; this puts a copy of the hook inside such a repository (a hook finds its
+# repository from its own path), so the repository's own paths are the ones under test.
+It 'guard: a repository under Development\test folders keeps the credential check on its source and the exemption on its tests' {
+    $base = Join-Path ([IO.Path]::GetTempPath()) ('guard-root-' + [guid]::NewGuid().ToString('N'))
+    $root = Join-Path $base 'Development\test\repo'
+    $credential = 'String password = "hunter2hunter2";'
+    try {
+        $hook = Copy-HookInto $guardPs $root
+        $writes = @(
+            @{ f = "$root\src\main\java\AuthService.java";              allowed = $false; n = 'an absolute source path' }
+            @{ f = ($root.Replace('\', '/') + '/src/main/java/AuthService.java'); allowed = $false; n = 'an absolute source path with forward slashes' }
+            @{ f = 'src\main\java\AuthService.java';                    allowed = $false; n = 'a relative source path' }
+            @{ f = "$root\src\test\..\main\java\AuthService.java";     allowed = $false; n = 'an absolute path that leaves src\test\ through ..' }
+            @{ f = $root.ToUpperInvariant() + '\src\main\java\AuthService.java'; allowed = $false; n = 'an absolute source path in another letter case' }
+            @{ f = "$root\src\test\java\AuthServiceTest.java";         allowed = $true;  n = 'an absolute test path' }
+            @{ f = "$root\src\integrationTest\java\AuthClient.java";   allowed = $true;  n = 'an absolute path in an integrationTest source set' }
+            @{ f = "$root\src\main\..\test\java\AuthServiceTest.java";  allowed = $true;  n = 'an absolute path that enters src\test\ through ..' }
+        )
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $write.f $credential } else { New-CopilotEvent $write.f $credential }
+                $expected = if ($write.allowed) { 'ALLOW' } elseif ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }
+                Assert-Decision (Invoke-Hook $hook $evt) $expected "$($write.n) ($surface)"
+            }
+        }
+        $patch = "*** Begin Patch`n*** Add File: $root\src\main\java\AuthService.java`n+$credential`n*** End Patch`n"
+        Assert-Decision (Invoke-Hook $hook (New-PatchEvent 'hooks.json' $patch)) 'DENY' 'an apply_patch Add File: at an absolute source path'
+    } finally { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# The path is read by its text alone. One the hook cannot read as a path under its repository exempts nothing:
+# a leading ~ (a home folder, which the host does not expand), a URI, a drive-relative, rooted or device path, a UNC
+# path on another host, a stream suffix, or a '..' out of the repository. \\?\C:\... is the drive path C:\... .
+It 'guard: a path the hook cannot read as under its repository is never exempt, and a \\?\ drive path is read as the drive path' {
+    $base = Join-Path ([IO.Path]::GetTempPath()) ('guard-root-' + [guid]::NewGuid().ToString('N'))
+    $root = Join-Path $base 'Development\test\shop'
+    $drive = $root.Substring(0, 2)
+    $credential = 'String password = "hunter2hunter2";'
+    try {
+        $hook = Copy-HookInto $guardPs $root
+        $writes = @(
+            @{ f = '~\Development\test\shop\src\main\java\AuthService.java'; allowed = $false; n = 'a ~ path that spells test folders' }
+            @{ f = '~/src/test/java/AuthServiceTest.java';                      allowed = $false; n = 'a ~ path to a test file' }
+            @{ f = 'file:///' + $root.Replace('\', '/') + '/src/test/java/AuthServiceTest.java'; allowed = $false; n = 'a file: URI to a test file' }
+            @{ f = $drive + 'src\test\java\AuthServiceTest.java';               allowed = $false; n = 'a drive-relative path' }
+            @{ f = '\src\test\java\AuthServiceTest.java';                       allowed = $false; n = 'a rooted path without a drive' }
+            @{ f = '/src/test/java/AuthServiceTest.java';                       allowed = $false; n = 'a rooted path with a forward slash' }
+            @{ f = '\\fileserver\share\src\test\java\AuthServiceTest.java';     allowed = $false; n = 'a UNC path to a test file' }
+            @{ f = '\\.\' + "$root\src\test\java\AuthServiceTest.java";         allowed = $false; n = 'a device path to a test file' }
+            @{ f = '\\?\UNC\fileserver\share\src\test\java\AuthServiceTest.java'; allowed = $false; n = 'a \\?\UNC path to a test file' }
+            @{ f = "$root\src\test\java\AuthServiceTest.java:notes";            allowed = $false; n = 'a test file with a stream suffix' }
+            @{ f = '..\shop\src\test\java\AuthServiceTest.java';                allowed = $false; n = 'a relative path that climbs out of the repository and back in' }
+            @{ f = '\\?\' + "$root\src\main\java\AuthService.java";     allowed = $false; n = 'a \\?\ drive path to source' }
+            @{ f = '\\?\' + "$root\src\test\java\AuthServiceTest.java";         allowed = $true;  n = 'a \\?\ drive path to a test file' }
+            @{ f = '\\?\' + "$root\src\main\..\test\java\AuthServiceTest.java"; allowed = $true; n = 'a \\?\ drive path that enters src\test\ through ..' }
+        )
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $write.f $credential } else { New-CopilotEvent $write.f $credential }
+                $expected = if ($write.allowed) { 'ALLOW' } elseif ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }
+                Assert-Decision (Invoke-Hook $hook $evt) $expected "$($write.n) ($surface)"
+            }
+        }
+    } finally { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# A repository opened through a UNC path (\\server\share\repo, \\wsl.localhost\Ubuntu\...) reads '\\server\share\' as the
+# drive part of a written path. The repository here is reached through this machine's administrative share \\localhost\<drive>$.
+$uncCase = 'guard: a repository opened through a UNC path keeps the exemption on its tests and the credential check on its source'
+$uncBase = Join-Path ([IO.Path]::GetTempPath()) ('guard-root-' + [guid]::NewGuid().ToString('N'))
+$uncTail = $uncBase.Substring(0, 1) + '$' + $uncBase.Substring(2)
+if (-not [regex]::IsMatch($uncBase, '^[A-Za-z]:\\') -or -not (Test-Path -LiteralPath ('\\localhost\' + $uncBase.Substring(0, 1) + '$\'))) {
+    Skip $uncCase "this machine has no administrative share \\localhost\$($uncBase.Substring(0, 1))`$ to reach the repository through"
+} else { It $uncCase {
+    $credential = 'String password = "hunter2hunter2";'
+    try {
+        $null = Copy-HookInto $guardPs (Join-Path $uncBase 'shop')
+        $uncRoot = '\\localhost\' + $uncTail + '\shop'
+        $hook = "$uncRoot\.claude\hooks\guard.ps1"
+        $writes = @(
+            @{ f = "$uncRoot\src\test\java\AuthServiceTest.java";                                  allowed = $true;  n = 'a UNC test path' }
+            @{ f = ($uncRoot.Replace('\', '/') + '/src/test/java/AuthServiceTest.java');           allowed = $true;  n = 'a UNC test path with forward slashes' }
+            @{ f = 'src\test\java\AuthServiceTest.java';                                           allowed = $true;  n = 'a relative test path' }
+            @{ f = "$uncRoot\src\main\java\AuthService.java";                              allowed = $false; n = 'a UNC source path' }
+            @{ f = "$uncRoot\tests\..\src\main\java\AuthService.java";                     allowed = $false; n = 'a UNC path that leaves tests\ through ..' }
+            @{ f = ('\\fileserver\' + $uncTail + '\shop\src\test\java\AuthServiceTest.java');       allowed = $false; n = 'the same path on another host' }
+            @{ f = ('\\localhost\' + $uncTail.Substring(0, 2) + '\..\' + $uncTail + '\shop\src\test\java\AuthServiceTest.java'); allowed = $false; n = 'a .. above the share' }
+        )
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $write.f $credential } else { New-CopilotEvent $write.f $credential }
+                $expected = if ($write.allowed) { 'ALLOW' } elseif ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }
+                Assert-Decision (Invoke-Hook $hook $evt) $expected "$($write.n) ($surface)"
+            }
+        }
+    } finally { Remove-Item -LiteralPath $uncBase -Recurse -Force -ErrorAction SilentlyContinue }
+} }
+
+# Node, which the hosts run on, resolves '.' and '..' and drops a trailing separator before it writes, so Foo.java\, Foo.java\. and
+# Foo.java\x\.. all write Foo.java (observed with Node's fs.writeFileSync); the extension checks read the name that walk leaves.
+It 'guard BLOCK (Claude) and DENY (Copilot): a trailing separator, \. or \x\.. after a .java or .spec.ts name still reads that name' {
+    $writes = @(
+        @{ f = 'src\Foo.java\';          c = 'int x = compute(); // NOSONAR' }
+        @{ f = 'src/Foo.java/.';         c = 'int x = compute(); // NOSONAR' }
+        @{ f = 'src\Foo.java\x\..';      c = 'int x = compute(); // NOSONAR' }
+        @{ f = 'src/app.spec.ts/';       c = "fit('x', () => {});" }
+        @{ f = 'src\app.spec.ts\x\..';   c = "fit('x', () => {});" }
+    )
+    foreach ($write in $writes) {
+        foreach ($surface in 'Claude', 'Copilot') {
+            $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $write.f $write.c } else { New-CopilotEvent $write.f $write.c }
+            Assert-Decision (Invoke-Hook $guardPs $evt) $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "$($write.f) ($surface)"
+        }
+    }
+}
+# Windows opens an 8.3 short name (APPSPE~1.TS is app.spec.ts where the volume keeps short names), which has lost the .spec infix.
+It 'guard BLOCK (Claude) and DENY (Copilot): a focused test written through an 8.3 short name of a spec file' {
+    foreach ($surface in 'Claude', 'Copilot') {
+        $evt = if ($surface -eq 'Claude') { New-ClaudeEvent 'src\APPSPE~1.TS' "fit('x', () => {});" } else { New-CopilotEvent 'src\APPSPE~1.TS' "fit('x', () => {});" }
+        Assert-Decision (Invoke-Hook $guardPs $evt) $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "src\APPSPE~1.TS ($surface)"
+    }
+}
+# A .java file's 8.3 short name keeps three letters of its extension (FOOSER~1.JAV is FooService.java).
+It 'guard BLOCK (Claude) and DENY (Copilot): an analyzer suppression written through an 8.3 short name of a .java file' {
+    foreach ($surface in 'Claude', 'Copilot') {
+        $evt = if ($surface -eq 'Claude') { New-ClaudeEvent 'src\main\java\FOOSER~1.JAV' 'int x = compute(); // NOSONAR' } else { New-CopilotEvent 'src\main\java\FOOSER~1.JAV' 'int x = compute(); // NOSONAR' }
+        Assert-Decision (Invoke-Hook $guardPs $evt) $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "src\main\java\FOOSER~1.JAV ($surface)"
+    }
+    # A .jav name without the ~N of a short name is not a Java file.
+    Assert-Decision (Invoke-Hook $guardPs (New-ClaudeEvent 'notes\readme.jav' 'int x = compute(); // NOSONAR')) 'ALLOW' 'notes\readme.jav'
+}
+
+# The hook reads its stdin as UTF-8, which is what the agents send, not through the console's input code page
+# (437, 850, 1252): decoded that way a non-ASCII folder name no longer matches the repository's root, and a
+# genuine test file is refused. This is red only where the console is not UTF-8 (the CP437 leg).
+It 'guard: a test file under a repository folder with a non-ASCII name is exempt, and its source is not' {
+    $base = Join-Path ([IO.Path]::GetTempPath()) ('guard-root-' + [guid]::NewGuid().ToString('N'))
+    $root = Join-Path $base ('M' + [char]0x00FC + 'ller\shop')
+    $credential = 'String password = "hunter2hunter2";'
+    try {
+        $hook = Copy-HookInto $guardPs $root
+        foreach ($surface in 'Claude', 'Copilot') {
+            $test = "$root\src\test\java\AuthServiceTest.java"; $source = "$root\src\main\java\AuthService.java"
+            $evtTest = if ($surface -eq 'Claude') { New-ClaudeEvent $test $credential } else { New-CopilotEvent $test $credential }
+            $evtSource = if ($surface -eq 'Claude') { New-ClaudeEvent $source $credential } else { New-CopilotEvent $source $credential }
+            Assert-Decision (Invoke-Hook $hook $evtTest) 'ALLOW' "a test file under $($root.Substring($base.Length)) ($surface)"
+            Assert-Decision (Invoke-Hook $hook $evtSource) $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "a source file under $($root.Substring($base.Length)) ($surface)"
+        }
+    } finally { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# --- A hostile write must not stall the hook past its time limit ---
+# Copilot's hooks.json gives the hook 10 s and Claude Code 60 s; past either the write goes ahead unchecked.
+# Invoke-Hook waits without end, so these runs wait up to $stallLimitMs and kill the hook past it. Each
+# payload is sized so that the quadratic pattern needs several times that limit on either host, while a
+# linear scan of it finishes in a second or two.
+$stallLimitMs = 15000
+function Invoke-HookBounded {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Json, [int]$TimeoutMs = 15000)
+    Assert-PowerShellSubject $Path
+    $stdinFile = [IO.Path]::GetTempFileName()
+    $stdoutFile = [IO.Path]::GetTempFileName()
+    $stderrFile = [IO.Path]::GetTempFileName()
+    $process = $null
+    try {
+        [IO.File]::WriteAllText($stdinFile, $Json, (New-Object System.Text.UTF8Encoding($false)))
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $process = Start-Process -FilePath (Get-PsExe) -ArgumentList ('"-NoProfile" "-ExecutionPolicy" "Bypass" "-File" "' + $Path + '"') -NoNewWindow -PassThru `
+            -RedirectStandardInput $stdinFile -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+        $null = $process.Handle   # keeps the exit code readable on Windows PowerShell 5.1
+        $finished = $process.WaitForExit($TimeoutMs)
+        $clock.Stop()
+        if (-not $finished) { try { $process.Kill() } catch { }; $process.WaitForExit() }
+        return [pscustomobject]@{ TimedOut = (-not $finished); Seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); Exit = $(if ($finished) { [int]$process.ExitCode } else { -1 }) }
+    } finally {
+        if ($process) { $process.Dispose() }
+        foreach ($tempFile in $stdinFile, $stdoutFile, $stderrFile) { if (Test-Path -LiteralPath $tempFile) { [IO.File]::Delete($tempFile) } }
+    }
+}
+It 'guard: a connection-string literal that never closes, with 60000 password keys, is decided inside the time limit' {
+    $content = 'String connectionString = "' + ('password=abcd;' * 60000)
+    $r = Invoke-HookBounded $guardPs (New-ClaudeEvent 'src/main/java/AuthService.java' $content) $stallLimitMs
+    Assert (-not $r.TimedOut) "the hook was still scanning after $($stallLimitMs / 1000) s on a $([int]($content.Length / 1024)) KB write and was killed"
+    Assert ($r.Exit -eq 0) "the hook exited $($r.Exit) after $($r.Seconds) s on a write with no credential literal in it"
+}
+# Each opening follows other text on its line, so only the annotation's own pattern reads it.
+It 'guard: 30000 unclosed @Test( openings, each after other text on its line, are decided inside the time limit' {
+    $content = "x@Test(`n" * 30000
+    $r = Invoke-HookBounded $guardPs (New-ClaudeEvent 'src/test/java/FooTest.java' $content) $stallLimitMs
+    Assert (-not $r.TimedOut) "the hook was still scanning after $($stallLimitMs / 1000) s on a $([int]($content.Length / 1024)) KB write and was killed"
+    Assert ($r.Exit -eq 0) "the hook exited $($r.Exit) after $($r.Seconds) s on a write with no skip in it"
+}
+# A path with a ~ made the hook ask the file system to expand an 8.3 name; for an unreachable host that waited
+# ~21 s per path (192.0.2.0/24 is TEST-NET-1, never routed). The path is now read by its text alone.
+It 'guard: a write to a UNC path with a ~ segment is decided inside the time limit' {
+    $r = Invoke-HookBounded $guardPs (New-ClaudeEvent '\\192.0.2.14\share\TESTS~1\AuthService.java' 'String password = "hunter2hunter2";') $stallLimitMs
+    Assert (-not $r.TimedOut) "the hook was still resolving the path after $($stallLimitMs / 1000) s and was killed"
+    Assert ($r.Exit -eq 2) "the hook exited $($r.Exit) after $($r.Seconds) s on a credential literal at a path outside the repository"
+}
+It 'guard: an apply_patch that adds three files under a UNC path with a ~ segment is decided inside the time limit' {
+    # A different host in each section: Windows remembers an unreachable one, which would answer the later sections at once.
+    $patch = "*** Begin Patch`n" + (-join @(1..3 | ForEach-Object { "*** Add File: \\192.0.2.$($_ + 20)\share\TESTS~$_\F$_.java`n+int x = $_;`n" })) +
+        "*** Add File: src\main\java\AuthService.java`n+String password = `"hunter2hunter2`";`n*** End Patch`n"
+    $r = Invoke-HookBounded $guardPs (New-PatchEvent '.claude/settings.json' $patch) $stallLimitMs
+    Assert (-not $r.TimedOut) "the hook was still resolving the paths after $($stallLimitMs / 1000) s and was killed"
+    Assert ($r.Exit -eq 2) "the hook exited $($r.Exit) after $($r.Seconds) s on a patch with a credential literal in it"
+}
+# The other scans that grew faster than their input. Each payload is a repeated fragment that the old pattern
+# re-read to the end of the text from every repetition (or, for the password keys, that the old code collected
+# into a growing array before it looked at the first); none is capped, so a longer real input is read the same.
+$stallCases = @(
+    @{ n = '200000 blank lines in a .java file';                           f = 'src/main/java/Foo.java'; c = ("`n" * 200000);                                            exit = 0 }
+    @{ n = '30000 lines that each open an unclosed @Test( in a .java file'; f = 'src/test/java/FooTest.java'; c = ("@Test(`n" * 30000);                                  exit = 0 }
+    @{ n = '30000 lines that each open an unclosed @SuppressWarnings( in a .java file'; f = 'src/main/java/Foo.java'; c = ("@SuppressWarnings(`n" * 30000);                  exit = 0 }
+    @{ n = 'a closed connection string with 150000 password keys';         f = 'src/main/java/AuthService.java'; c = ('String connectionString = "' + ('password=abcd;' * 150000) + '"'); exit = 2 }
+    @{ n = '20000 SAS sv=...& fragments';                                  f = 'src/main/java/Storage.java'; c = ('sv=2022-11-02&' * 20000);                                       exit = 0 }
+    @{ n = '12000 SAS sig= fragments, each followed by an &';              f = 'src/main/java/Storage.java'; c = (('sig=' + ('A' * 40) + '&') * 12000);                            exit = 0 }
+    @{ n = 'one SAS sig= value of 100000 characters';                      f = 'src/main/java/Storage.java'; c = ('sig=' + ('A' * 100000));                                        exit = 0 }
+    @{ n = 'a credential literal of 1500000 < characters';                 f = 'src/main/java/AuthService.java'; c = ('String password = "' + ('<' * 1500000) + '"');      exit = 2 }
+)
+foreach ($stall in $stallCases) {
+    It "guard: $($stall.n) is decided inside the time limit" {
+        $r = Invoke-HookBounded $guardPs (New-ClaudeEvent $stall.f $stall.c) $stallLimitMs
+        Assert (-not $r.TimedOut) "the hook was still scanning after $($stallLimitMs / 1000) s on a $([int]($stall.c.Length / 1024)) KB write and was killed"
+        Assert ($r.Exit -eq $stall.exit) "the hook exited $($r.Exit) after $($r.Seconds) s; expected $($stall.exit)"
+    }
+}
+
 # Every case above pipes stdin straight into guard.ps1. The agent host does not: the registration
 # carries "shell": "powershell", so the whole command STRING runs inside an outer PowerShell, and
 # `-Command` collapses a failing native command's exit code to 1. The host then reads a non-blocking

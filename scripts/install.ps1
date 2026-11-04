@@ -1,5 +1,5 @@
 ﻿# Install the AI Tech Lead Framework into a target repository.
-# Usage: pwsh -NoProfile -File scripts/install.ps1 [-AllowDirtyTree] [-WhatIf] [-AllowDowngrade] [-AllowOutdated] C:\path\to\target-repo
+# Usage: pwsh -NoProfile -File scripts/install.ps1 [-AllowDirtyTree] [-WhatIf] [-AllowDowngrade] [-AllowOutdated] [-AllowStackChange] [-Reinstall] C:\path\to\target-repo
 #
 # Before it changes anything, it asks the remote of the framework clone it runs from whether that
 # clone is out of date: a newer vX.Y.Z release tag than this copy's version, or an upstream branch this
@@ -23,12 +23,20 @@
 #                paths are restored; framework-owned machinery is overwritten; mixed-ownership
 #                .claude/settings.json is backed up, refreshed, and adapted to the host. An older
 #                instruction layout (project text in CLAUDE.md) is moved once into AGENTS.md.
+#
+# -Reinstall (an existing install only; it needs a clean Git tree and refuses -AllowDirtyTree): an update from
+# a release older than the retirement ledger's oldest entry deletes nothing, so the old framework files stay
+# beside the new ones. -Reinstall instead deletes the framework files Git tracks under .claude/, .github/
+# instructions|chatmodes|skills, .agents/skills and tests/hooks, plus every other file this release or its
+# ledger names, then installs this release fresh. No backup is written: the last commit holds what it deletes.
 param(
     [Parameter(Mandatory = $true)][string]$Target,
     [switch]$AllowDirtyTree,
     [switch]$WhatIf,
     [switch]$AllowDowngrade,
-    [switch]$AllowOutdated
+    [switch]$AllowOutdated,
+    [switch]$AllowStackChange,
+    [switch]$Reinstall
 )
 $ErrorActionPreference = 'Stop'
 $followUpPowerShell = if ($PSVersionTable.PSVersion.Major -ge 7) {
@@ -39,12 +47,32 @@ $followUpPowerShell = if ($PSVersionTable.PSVersion.Major -ge 7) {
 $pwshAvailable = $PSVersionTable.PSVersion.Major -ge 7 -or
     $null -ne (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
 
-if (-not (Test-Path -LiteralPath $Target -PathType Container)) { Write-Error "Target '$Target' is not a directory."; exit 2 }
+# A path Test-Path cannot evaluate (cmd turns `"C:\x\"` into `C:\x"`; 5.1 throws "Illegal characters") is the same usage error.
+$targetIsDirectory = try { Test-Path -LiteralPath $Target -PathType Container } catch [System.ArgumentException] { $false }
+if (-not $targetIsDirectory) { [Console]::Error.WriteLine("Target '$Target' is not a directory."); exit 2 }
 
 # -LiteralPath: read as a wildcard, 'repo[a]' resolves a sibling 'repoa' and the install lands there.
 $src = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $tgt = (Resolve-Path -LiteralPath $Target).Path
-if ($tgt -eq $src) { Write-Error "Target is the template repo itself — choose a different target."; exit 2 }
+# A target given with a trailing separator ('..\My Repo\', as tab completion writes it) keeps it. Windows
+# PowerShell 5.1 then hands Git '-C "C:\x\My Repo\"', which Git reads as an escaped quote, so every Git
+# question fails; the reparse-point walk never meets '$tgt' and runs on to the drive root; and the
+# self-install check misses. Trim once, here. A root stays whole: 'C:\' and a UNC share root ('\\server\share\')
+# are only valid with their final separator ('C:' alone means the drive's current directory, '\\server\share'
+# is not a folder path every API accepts), and GetPathRoot says where that root ends.
+$tgtRoot = [IO.Path]::GetPathRoot($tgt)
+if ($tgt.Length -gt $tgtRoot.Length) { $tgt = $tgt.TrimEnd('\', '/'); if ($tgt.Length -lt $tgtRoot.Length) { $tgt = $tgtRoot } }
+$src = $src.TrimEnd('\', '/')
+if ($tgt -eq $src) { [Console]::Error.WriteLine("Target is the template repo itself — choose a different target."); exit 2 }
+# An entry is a link only when it is a reparse point whose LinkType is SymbolicLink or Junction, or that
+# reports a Target. Cloud-files folders (OneDrive) are reparse points with neither and are not links.
+# Never reduce this to the attribute alone, and never accept a link by anything looser than this test.
+function Test-IsLinkEntry {
+    param($Entry)
+    if (-not $Entry -or ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { return $false }
+    if ([string]$Entry.LinkType -in 'SymbolicLink', 'Junction') { return $true }
+    return ([string]($Entry.Target -join '')).Length -gt 0
+}
 # Brownfield archive paths must never traverse a reparse point. Resolving a target path is not
 # enough: a junction/symlink below it can redirect either the collision source or the archive
 # destination outside the consumer repository before Move-Item gets a chance to report anything.
@@ -55,7 +83,7 @@ function Get-ReparsePointAncestor {
         # Get-Item -Force sees a dangling link where Test-Path reports false. Do not replace this
         # with a Test-Path guard: that was the route by which a broken link escaped preflight.
         $item = Get-Item -Force -LiteralPath $current -ErrorAction SilentlyContinue
-        if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return $current }
+        if ($item -and (Test-IsLinkEntry $item)) { return $current }
         if ($current -eq $tgt) { return $null }
         $parent = Split-Path -Parent $current
         if (-not $parent -or $parent -eq $current) { return $null }
@@ -190,6 +218,10 @@ function Compare-ReleaseVersion {
     return 0
 }
 
+# A caller's pathspec switches change what every pathspec below means: GIT_LITERAL_PATHSPECS reads a ':(literal)' or
+# ':(icase)' prefix as part of the file name, so it matches nothing. Every git this installer runs goes without them,
+# and the caller's environment is left as it was.
+$script:GitPathspecSwitches = @('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS')
 # One git command in the framework clone, bounded by the check's shared deadline so that no remote can
 # hold the install: stdin is closed, Git's own prompts are off (terminal, Git Credential Manager, askpass),
 # and at the deadline the process tree is killed, prompt or not. $null means git could not be run.
@@ -213,6 +245,7 @@ function Invoke-SourceGit {
         # Empty, not absent: git then also skips core.askPass and SSH_ASKPASS.
         $psi.EnvironmentVariables['GIT_ASKPASS'] = ''
         $psi.EnvironmentVariables['SSH_ASKPASS_REQUIRE'] = 'never'
+        foreach ($name in $script:GitPathspecSwitches) { [void]$psi.EnvironmentVariables.Remove($name) }
         $proc = [System.Diagnostics.Process]::Start($psi)
         $proc.StandardInput.Close()
         $stdout = $proc.StandardOutput.ReadToEndAsync()
@@ -330,7 +363,7 @@ $excludedFromInstall = @('.git', '.template-repo', 'README.md', 'CHANGELOG.md', 
 # archives them unless the copy-if-absent policy below keeps the live path for in-place screening.
 $protected = @('CLAUDE.md', 'AGENTS.md', 'TECH_DEBT.md', 'SECURITY_FINDINGS.md', 'LEARNINGS.md',
     'FRAMEWORK-CONTEXT.md', '.github/copilot-instructions.md', 'docs/ARCHITECTURE.md',
-    'docs/architecture-decisions.md', 'docs/wiki/INDEX.md', 'LICENSES/ai-tech-lead-MIT.txt')
+    'docs/architecture-decisions.md', 'docs/wiki/INDEX.md')
 # Persistent state is copied only when absent. The composer reads this policy from both installer
 # PowerShell installer authority and emits it as consumer-owned/protected in framework-ownership.json.
 $persistentCopyIfAbsent = @(
@@ -354,6 +387,14 @@ $adoptionSignals = @('CLAUDE.md', 'AGENTS.md', 'GEMINI.md', '.cursorrules', '.cu
     'docs/wiki/INDEX.md')
 
 $updateMode = Test-Path -LiteralPath (Join-Path $tgt '.claude/framework-version.json')
+if ($Reinstall -and $AllowDirtyTree) {
+    [Console]::Error.WriteLine('ERROR: -Reinstall cannot be combined with -AllowDirtyTree: a reinstall deletes the old framework files and writes no backup, so a clean Git tree, whose last commit holds them, is the only way back. Commit or stash your changes, then re-run with -Reinstall alone. Nothing was changed.')
+    exit 4
+}
+if ($Reinstall -and -not $updateMode) {
+    [Console]::Error.WriteLine('ERROR: -Reinstall applies only to an existing install (one with .claude/framework-version.json), and this target has none. Run the installer without -Reinstall. Nothing was changed.')
+    exit 4
+}
 $detected = @()
 if (-not $updateMode) {
     $detected = @($adoptionSignals | Where-Object { Test-Path -LiteralPath (Join-Path $tgt $_) })
@@ -379,7 +420,8 @@ try {
 
 $incomingVersionPath = Join-Path $src '.claude/framework-version.json'
 try {
-    $incomingVersion = [string](Get-Content -Raw -LiteralPath $incomingVersionPath | ConvertFrom-Json).version
+    $incomingStamp = Get-Content -Raw -LiteralPath $incomingVersionPath | ConvertFrom-Json
+    $incomingVersion = [string]$incomingStamp.version
     [void](Compare-ReleaseVersion -Left $incomingVersion -Right $incomingVersion)
 } catch {
     [Console]::Error.WriteLine("ERROR: Cannot validate incoming framework version: $($_.Exception.Message)")
@@ -394,7 +436,8 @@ if ($sourceFreshness.State -eq 'outdated' -and -not $AllowOutdated) {
 }
 if ($updateMode) {
     try {
-        $installedVersion = [string](Get-Content -Raw -LiteralPath (Join-Path $tgt '.claude/framework-version.json') | ConvertFrom-Json).version
+        $installedStamp = Get-Content -Raw -LiteralPath (Join-Path $tgt '.claude/framework-version.json') | ConvertFrom-Json
+        $installedVersion = [string]$installedStamp.version
         $versionComparison = Compare-ReleaseVersion -Left $installedVersion -Right $incomingVersion
     } catch {
         [Console]::Error.WriteLine("CANT-VERIFY: Installed framework version cannot be compared safely: $($_.Exception.Message)")
@@ -404,39 +447,27 @@ if ($updateMode) {
         [Console]::Error.WriteLine("ERROR: Refusing framework downgrade from $installedVersion to $incomingVersion before mutation. Re-run with -AllowDowngrade only after reviewing the older release.")
         exit 4
     }
-}
-
-# Legal files need their own preservation decision: generic protection would freeze an explicitly
-# recognised prior licence; bulk copying would clobber consumer collisions. Preflight their policy
-# before mutation and use the licence decision when planning writes below.
-$legalLicense = 'LICENSES/ai-tech-lead-MIT.txt'
-$legalNotice = 'NOTICE-ai-tech-lead.md'
-$sourceLicense = Join-Path $src $legalLicense
-$targetLicense = Join-Path $tgt $legalLicense
-$targetNotice = Join-Path $tgt $legalNotice
-$copyLegalLicense = $true
-if (Test-Path -LiteralPath $targetLicense -PathType Leaf) {
-    $sourceText = [IO.File]::ReadAllText($sourceLicense) -replace "`r`n", "`n" -replace "`r", "`n"
-    $targetText = [IO.File]::ReadAllText($targetLicense) -replace "`r`n", "`n" -replace "`r", "`n"
-    if ($sourceText -ceq $targetText) {
-        $copyLegalLicense = $false
-    } else {
-        # Only the exact prior framework notice may migrate to the contributors attribution.
-        # Hash the whole normalized text so changed holders or MIT terms still refuse.
-        $licenseSha = [Security.Cryptography.SHA256]::Create()
-        try {
-            $targetLicenseHash = [BitConverter]::ToString($licenseSha.ComputeHash([Text.Encoding]::UTF8.GetBytes($targetText))).Replace('-', '').ToLowerInvariant()
-        } finally { $licenseSha.Dispose() }
-        if ($targetLicenseHash -cne '14d518c3282ed071127059700be0498802c3a89ddeca37e42150445f93a04e17') {
-            [Console]::Error.WriteLine("ERROR: Refusing to overwrite '$legalLicense': the existing file is not identical to the framework licence.")
-            exit 3
+    # Both stamps name a stack: a different one is a switch, not an update. The old stack's files would stay live but
+    # unowned, so no later update would refresh or remove them. A stamp without a template names no stack to compare.
+    $stackChange = $null
+    if ($installedStamp.template -is [string] -and $incomingStamp.template -is [string] -and
+        $installedStamp.template.Length -gt 0 -and $incomingStamp.template.Length -gt 0 -and $installedStamp.template -cne $incomingStamp.template) {
+        $stackChange = "$($installedStamp.template) to $($incomingStamp.template)"
+        if (-not $AllowStackChange) {
+            [Console]::Error.WriteLine("ERROR: Refusing to change this install's stack from $stackChange before mutation: its .claude/framework-version.json names $($installedStamp.template), and this release is $($incomingStamp.template). If the stack was a mistake, run the $($installedStamp.template) distribution's installer instead (for dotnet, angular or monorepo, the root install.ps1 of an ai-tech-lead clone reads the stack from the stamp). To move to $($incomingStamp.template) on purpose, re-run with -AllowStackChange: the files only the $($installedStamp.template) release ships stay in place, and no later update refreshes or removes them. Nothing was changed.")
+            exit 4
         }
     }
-}
-if ((Test-Path -LiteralPath $targetNotice -PathType Leaf) -and
-    -not ([IO.File]::ReadAllText($targetNotice).Contains('FRAMEWORK-OWNED'))) {
-    [Console]::Error.WriteLine("ERROR: Refusing to overwrite '$legalNotice': the existing file is not marked FRAMEWORK-OWNED.")
-    exit 3
+    # Below the ledger's oldest entry no manifest or retirement record exists to delete by, so an update would only add
+    # files beside the old ones. The floor is read from the ledger, never written here; an empty ledger sets none.
+    $ledgerFloor = $null
+    foreach ($ledgerEntry in $retirementLedger.Values) {
+        if ($null -eq $ledgerFloor -or (Compare-ReleaseVersion -Left $ledgerEntry.Version -Right $ledgerFloor) -lt 0) { $ledgerFloor = $ledgerEntry.Version }
+    }
+    if ($ledgerFloor -and (Compare-ReleaseVersion -Left $installedVersion -Right $ledgerFloor) -lt 0 -and -not $Reinstall) {
+        [Console]::Error.WriteLine("ERROR: Refusing to update from $installedVersion before mutation: releases before $ledgerFloor left no ownership manifest or retirement record this installer can use, so an update would leave that release's framework files (old hooks, commands, scripts and settings) in place beside the new ones. Re-run with -Reinstall: it deletes the old framework files Git tracks and installs this release fresh, keeping your protected files (AGENTS.md, CLAUDE.md, LEARNINGS.md and the others), files Git does not track, and your own code outside the folders it clears (-WhatIf lists every file it would delete). It needs a clean Git tree, since your last commit is then the only copy of what it deletes. Nothing was changed.")
+        exit 4
+    }
 }
 
 # A shipped path already holding other bytes is consumer content the copy would overwrite, whether
@@ -445,11 +476,15 @@ if ((Test-Path -LiteralPath $targetNotice -PathType Leaf) -and
 # interrupted greenfield re-run greenfield; compare them raw, never line-ending-normalized.
 if (-not $updateMode) {
     foreach ($relative in $incomingPaths) {
-        if ($relative -in $copyIfAbsent -or $relative -in @($legalLicense, $legalNotice)) { continue }
+        if ($relative -in $copyIfAbsent) { continue }
         $existing = Get-ContainedTargetPath -Relative $relative
         if (-not (Test-Path -LiteralPath $existing -PathType Leaf)) { continue }
-        # Never read through a link; the brownfield preflight refuses it by name.
-        if (Get-ReparsePointAncestor -Path $existing) { $detected += $relative; continue }
+        # Never read through a link; the brownfield preflight refuses it by name. A linked wrapper path
+        # is no collision: the install keeps the link and leaves that wrapper out.
+        if (Get-ReparsePointAncestor -Path $existing) {
+            if ($relative -notmatch '^\.agents/skills/[a-z0-9-]+/SKILL\.md$') { $detected += $relative }
+            continue
+        }
         try {
             $same = [Convert]::ToBase64String([IO.File]::ReadAllBytes($existing)) -ceq
                 [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $src $relative)))
@@ -473,7 +508,9 @@ $retirementPreserve = New-Object System.Collections.Generic.List[string]
 $reconciliationMessages = New-Object System.Collections.Generic.List[string]
 if ($updateMode) {
     $previousManifestPath = Join-Path $tgt 'framework-ownership.json'
-    if (-not (Test-Path -LiteralPath $previousManifestPath -PathType Leaf)) {
+    if ($Reinstall) {
+        # The sweep below replaces the retirement plan; the previous manifest is not read.
+    } elseif (-not (Test-Path -LiteralPath $previousManifestPath -PathType Leaf)) {
         $reconciliationMessages.Add('CANT-VERIFY: previous framework-ownership.json is missing; additive compatibility mode will perform no stale deletion.')
     } elseif (Get-ReparsePointAncestor -Path $previousManifestPath) {
         $reconciliationMessages.Add('CANT-VERIFY: previous framework-ownership.json traverses a reparse/symlink; additive compatibility mode will perform no stale deletion.')
@@ -531,6 +568,18 @@ if ($updateMode) {
             }
         }
     }
+    if ($stackChange -and $Reinstall) {
+        $reconciliationMessages.Add("NOTICE: -AllowStackChange accepted for $stackChange with -Reinstall. Files only the $($installedStamp.template) release shipped outside the folders -Reinstall clears stay in place: delete the ones you do not want.")
+    } elseif ($stackChange) {
+        $staysNote = "They stay in place, and no later update refreshes or removes them: delete the ones you do not want."
+        if ($previous) {
+            [string[]]$dropped = @($previous.Entries | Where-Object { [string]$_.ownership -ceq 'framework-owned/overwritten' -and -not $incoming.ByPath.ContainsKey([string]$_.path) -and -not $retirementLedger.ContainsKey([string]$_.path) } | ForEach-Object { [string]$_.path })
+            [Array]::Sort($dropped, [StringComparer]::Ordinal)
+            $reconciliationMessages.Add("NOTICE: -AllowStackChange accepted for $stackChange. The $($installedStamp.template) release owned $($dropped.Count) path(s) this release does not ship: $($dropped -join ', '). $staysNote")
+        } else {
+            $reconciliationMessages.Add("NOTICE: -AllowStackChange accepted for $stackChange. The previous framework-ownership.json could not be used, so the paths only the $($installedStamp.template) release shipped cannot be listed. $staysNote")
+        }
+    }
 }
 
 # Find one named directory entry without dereferencing it. Get-Item -Force sees a dangling link
@@ -571,9 +620,13 @@ function Test-GitRepositoryEvidence {
 function Invoke-GitText {
     param([Parameter(Mandatory = $true)][string]$GitPath, [Parameter(Mandatory = $true)][string[]]$Arguments)
     $priorPreference = $ErrorActionPreference
+    # The native call inherits this process's environment, so the pathspec switches are cleared around it and restored.
+    $priorPathspec = @{}
+    foreach ($name in $script:GitPathspecSwitches) { $priorPathspec[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
     $stdout = @()
     $exitCode = $null
     try {
+        foreach ($name in $script:GitPathspecSwitches) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
         $ErrorActionPreference = 'Continue'
         # LASTEXITCODE is maintained in the runspace's global scope. Creating a local variable here
         # shadows the value the native adapter updates and makes a successful launch look absent.
@@ -587,6 +640,7 @@ function Invoke-GitText {
         }
     } finally {
         $ErrorActionPreference = $priorPreference
+        foreach ($name in $script:GitPathspecSwitches) { [Environment]::SetEnvironmentVariable($name, $priorPathspec[$name], 'Process') }
     }
     $normalized = (@($stdout | ForEach-Object { ([string]$_).TrimEnd("`r") }) -join "`n")
     return [pscustomobject]@{
@@ -597,9 +651,256 @@ function Invoke-GitText {
     }
 }
 
-function Stop-UnverifiableGitPreflight {
-    [Console]::Error.WriteLine('CANT-VERIFY: Git state for this update/brownfield target could not be verified safely. Unset Git routing variables, install or repair Git, or repair/remove corrupt repository metadata, then re-run the installer.')
+# Git prints a path's bytes as UTF-8, but PowerShell decodes a captured native command with the console's code page, so
+# at chcp 850 'zugänge.env' reads 'zug├ñnge.env', and Git quotes non-ASCII unless core.quotePath is false. Every path a
+# leftover decision is built from is therefore read here: -z records, raw bytes decoded as UTF-8,
+# stderr kept apart. Stdin is never redirected: Windows PowerShell's .NET writes the console's UTF-8 preamble into it.
+# $null: Git did not start or exited outside SuccessCodes.
+function ConvertTo-NativeArgument {
+    param([string]$Value)
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    return '"' + [regex]::Replace($Value, '(\\*)("|$)', [Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value * 2 + $(if ($m.Groups[2].Value) { '\"' } else { '' }) }) + '"'
+}
+function Invoke-GitRecords {
+    param([Parameter(Mandatory = $true)][string]$GitPath, [Parameter(Mandatory = $true)][string[]]$Arguments, [int[]]$SuccessCodes = @(0))
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $GitPath
+    $start.Arguments = @($Arguments | ForEach-Object { ConvertTo-NativeArgument -Value $_ }) -join ' '
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($name in $script:GitPathspecSwitches) { [void]$start.EnvironmentVariables.Remove($name) }
+    try {
+        $process = [Diagnostics.Process]::Start($start)
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $bytes = New-Object IO.MemoryStream
+        $process.StandardOutput.BaseStream.CopyTo($bytes)
+        $process.WaitForExit()
+        [void]$stderr.Result
+        if ($SuccessCodes -notcontains $process.ExitCode) { return $null }
+    } catch { return $null }
+    return , @([Text.UTF8Encoding]::new($false).GetString($bytes.ToArray()).Split([char]0) | Where-Object { $_.Length -gt 0 })
+}
+
+# Every copy an update saves goes below .claude/framework-update-backup/, kept out of Git by a '*' line
+# that ENDS that folder's .gitignore: the last matching line wins, so no team line before it can re-include a copy, and
+# Git reads no .gitignore or .gitattributes below an excluded folder. Copies an earlier update left there where Git
+# could commit them are untracked status records below the target's folder; Git prints status paths from the
+# repository root, so a target in a subfolder strips its prefix first. The lists earlier updates wrote are not copies.
+$script:BackupLists = @('.claude/framework-update-backup/.gitignore', '.claude/framework-update-backup/files/.gitignore', '.claude/framework-update-backup/agents-skills/.gitignore')
+function Get-TargetStatus {
+    param([Parameter(Mandatory = $true)][string]$GitPath)
+    $prefix = Invoke-GitRecords -GitPath $GitPath -Arguments @('-C', $tgt, 'rev-parse', '--show-prefix')
+    $records = Invoke-GitRecords -GitPath $GitPath -Arguments @('--no-optional-locks', '-C', $tgt, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
+    if ($null -eq $prefix -or $null -eq $records) { return $null }
+    return [pscustomobject]@{ Records = @($records); Prefix = (@($prefix) -join '').TrimEnd([char]13, [char]10) }
+}
+function ConvertFrom-BackupRecord {
+    param([string]$Record, [string]$Prefix)
+    if (-not $Record.StartsWith('?? ', [StringComparison]::Ordinal)) { return $null }
+    $path = $Record.Substring(3)
+    if (-not $path.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $path = $path.Substring($Prefix.Length)
+    # Ignoring case: on Windows Git (core.ignorecase) a folder renamed in case is the same folder.
+    if (-not $path.StartsWith('.claude/framework-update-backup/', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    return $path
+}
+function Get-BackupResidue {
+    param([Parameter(Mandatory = $true)]$Status)
+    return , @($Status.Records | ForEach-Object { ConvertFrom-BackupRecord -Record $_ -Prefix $Status.Prefix } | Where-Object { $null -ne $_ -and $_ -notin $script:BackupLists })
+}
+# Git matches a plain pathspec by exact case, so a backup folder Git tracks as .claude/Framework-Update-Backup/ would
+# slip past one; ':(icase)' matches it whatever its case.
+$script:BackupPathspec = ':(icase).claude/framework-update-backup'
+# The paths Git tracks below the backup folder, target-relative. '*' hides only what Git does not track, so no copy is
+# ever written onto one of them: git add -A would take its new bytes. Compared ignoring case, since Windows writes either
+# spelling to one file. Read once, as -z records decoded as UTF-8; empty without Git.
+$script:BackupTrackedSet = $null
+function Get-BackupTracked {
+    if ($null -eq $script:BackupTrackedSet) {
+        $script:BackupTrackedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $git = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $routed = @(@('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE') | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') }).Count -gt 0
+        if ($git.Count -gt 0 -and -not $routed) {
+            $records = Invoke-GitRecords -GitPath ([string]$git[0].Source) -Arguments @('-C', $tgt, 'ls-files', '-z', '--', $script:BackupPathspec)
+            if ($null -ne $records) { foreach ($record in $records) { [void]$script:BackupTrackedSet.Add($record) } }
+        }
+    }
+    return , $script:BackupTrackedSet
+}
+# The list as Git must read it. 'kept': it already ends with '*'. 'write': Bytes is it with '*' appended, one saved as
+# UTF-16 rewritten as UTF-8, which Git reads. 'blocked': a link, or not a readable file, is never read or written
+# through (Git ignores a .gitignore that is a symbolic link, and a hard link's other names would change too).
+# 'unwritable': it needs the '*' but cannot be opened for writing (read-only, say), found before any change.
+function Get-BackupKeepOut {
+    $path = Get-ContainedTargetPath -Relative '.claude/framework-update-backup/.gitignore'
+    $item = Get-Item -Force -LiteralPath $path -ErrorAction SilentlyContinue
+    $reason = $null
+    if (Get-ReparsePointAncestor -Path $path) { $reason = 'is a symbolic link or junction, or lies below one' }
+    elseif ($item -and $item.PSIsContainer) { $reason = 'is not a regular file' }
+    elseif ($item -and [string]$item.LinkType -eq 'HardLink') { $reason = 'is a hard link' }
+    $body = [byte[]]@()
+    if (-not $reason -and $item) { try { $body = [IO.File]::ReadAllBytes($path) } catch { $reason = 'could not be read' } }
+    if ($reason) { return [pscustomobject]@{ State = 'blocked'; Reason = $reason; Bytes = $null } }
+    $wide = $body.Length -ge 2 -and (($body[0] -eq 0xFF -and $body[1] -eq 0xFE) -or ($body[0] -eq 0xFE -and $body[1] -eq 0xFF))
+    $text = if ($wide) { [IO.File]::ReadAllText($path) } else { [Text.UTF8Encoding]::new($false).GetString($body).TrimStart([char]0xFEFF) }
+    if ($wide) { $body = [Text.UTF8Encoding]::new($false).GetBytes($text) }
+    $lines = @($text -split "`n" | ForEach-Object { $_.TrimEnd([char]13) } | Where-Object { $_.Trim().Length -gt 0 })
+    if (-not $wide -and $lines.Count -gt 0 -and $lines[-1] -ceq '*') { return [pscustomobject]@{ State = 'kept'; Reason = $null; Bytes = $null } }
+    if ($item) {
+        # Opened for writing as Write-BackupKeepOut opens it, never written: FileMode.Open neither truncates nor changes the file.
+        try { $probe = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read); $probe.Dispose() }
+        catch {
+            $marks = @(@('ReadOnly', 'Hidden', 'System') | Where-Object { ($item.Attributes -band [IO.FileAttributes]::$_) -ne 0 })
+            $message = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+            $reason = if ($marks.Count -gt 0) { "it is marked $($marks -join ' and '): $message" } else { $message }
+            return [pscustomobject]@{ State = 'unwritable'; Reason = $reason; Bytes = $null }
+        }
+    }
+    $star = [Text.Encoding]::ASCII.GetBytes($(if ($body.Length -gt 0 -and $body[-1] -ne 0x0A) { "`n*`n" } else { "*`n" }))
+    $bytes = New-Object byte[] ($body.Length + $star.Length)
+    [Array]::Copy($body, 0, $bytes, 0, $body.Length)
+    [Array]::Copy($star, 0, $bytes, $body.Length, $star.Length)
+    return [pscustomobject]@{ State = 'write'; Reason = $null; Bytes = $bytes }
+}
+# Writes the list in place, opened as the planning probe opened it and truncated, so one checked out Hidden
+# (core.hideDotFiles) is written and keeps its attributes: File.WriteAllBytes opens with FileMode.Create, which Windows
+# refuses for an existing Hidden file.
+function Write-BackupKeepOut {
+    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    $path = Get-ContainedTargetPath -Relative '.claude/framework-update-backup/.gitignore'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    $stream = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $stream.SetLength(0); $stream.Write($Bytes, 0, $Bytes.Length) } finally { $stream.Dispose() }
+}
+# How many files below the backup folder Git could still commit: each untracked one Git does not ignore, and each path
+# this run wrote ($Written, target-relative) that Git shows at all, modified, added or otherwise. A rename or copy
+# record is followed by its source path, which is skipped. $null: Git could not say.
+function Get-BackupVisibleCount {
+    param([Parameter(Mandatory = $true)][string]$GitPath, [string]$Prefix = '', $Written = $null)
+    $records = Invoke-GitRecords -GitPath $GitPath -Arguments @('--no-optional-locks', '-C', $tgt, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', $script:BackupPathspec)
+    if ($null -eq $records) { return $null }
+    $records = @($records)
+    $count = 0
+    for ($i = 0; $i -lt $records.Count; $i++) {
+        $record = [string]$records[$i]
+        if ($record.Length -lt 4) { continue }
+        $code = $record.Substring(0, 2)
+        $path = $record.Substring(3)
+        if ($code.IndexOfAny([char[]]'RC') -ge 0) { $i++ }
+        if ($path.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { $path = $path.Substring($Prefix.Length) }
+        if ($code -ceq '??' -or ($null -ne $Written -and $Written.Contains($path))) { $count++ }
+    }
+    return $count
+}
+# The untracked paths Git reports below $Folder with status $Code, '!!' ignored or '??' committable, target-relative, read
+# as Get-BackupVisibleCount reads them. $null: Git could not say.
+function Get-UntrackedStatusPaths {
+    param([Parameter(Mandatory = $true)][string]$GitPath, [string]$Prefix = '', [Parameter(Mandatory = $true)][string]$Folder, [Parameter(Mandatory = $true)][string]$Code)
+    $arguments = @('--no-optional-locks', '-C', $tgt, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
+    if ($Code -ceq '!!') { $arguments += '--ignored' }
+    $records = Invoke-GitRecords -GitPath $GitPath -Arguments ($arguments + @('--', $(if ($Folder -eq '.') { '.' } else { ":(icase,literal)$Folder" })))
+    if ($null -eq $records) { return $null }
+    $records = @($records)
+    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    for ($i = 0; $i -lt $records.Count; $i++) {
+        $record = [string]$records[$i]
+        if ($record.Length -lt 4) { continue }
+        if ($record.Substring(0, 2).IndexOfAny([char[]]'RC') -ge 0) { $i++; continue }
+        if (-not $record.StartsWith("$Code ", [StringComparison]::Ordinal)) { continue }
+        $path = $record.Substring(3)
+        if ($path.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { $path = $path.Substring($Prefix.Length) }
+        [void]$paths.Add($path)
+    }
+    return , $paths
+}
+# Git's path when the target is inside a Git work tree, where a file can be committed; otherwise $null.
+function Get-WorkTreeGit {
+    $gitPath = Resolve-AdoptionGit
+    if (-not $gitPath) { return $null }
+    $inside = Invoke-GitText -GitPath $gitPath -Arguments @('-C', $tgt, 'rev-parse', '--is-inside-work-tree')
+    if ($inside.Started -and $inside.ExitCode -eq 0 -and $inside.Output -ceq 'true') { return $gitPath }
+    return $null
+}
+# The tracked files, target-relative, marked skip-worktree or assume-unchanged (an 'S' or a lower-case tag in ls-files -v):
+# Git does not see their local changes, and check-ignore never reports a tracked path, so a copy of one at a path Git does
+# not ignore commits those changes. Read once, as -z records decoded as UTF-8, and matched ignoring case, as Windows Git
+# (core.ignorecase) matches a path. Empty without Git or outside a work tree, where nothing is committed; $null when Git
+# could not say.
+$script:GitSkippedSet = $null
+function Get-GitSkippedFiles {
+    if ($null -ne $script:GitSkippedSet) { return , $script:GitSkippedSet }
+    $skipped = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $gitPath = Get-WorkTreeGit
+    if ($gitPath) {
+        $records = Invoke-GitRecords -GitPath $gitPath -Arguments @('-C', $tgt, 'ls-files', '-v', '-z')
+        if ($null -eq $records) { return $null }
+        foreach ($record in @($records)) {
+            if ($record.Length -gt 2 -and ($record[0] -ceq 'S' -or [char]::IsLower($record[0]))) { [void]$skipped.Add($record.Substring(2)) }
+        }
+    }
+    $script:GitSkippedSet = $skipped
+    return , $skipped
+}
+# The files below $Folder, target-relative, whose bytes on disk Git never commits from there: untracked ones it ignores,
+# and the skipped tracked ones above. A copy of one at a path Git does not ignore would be committable. Matched ignoring
+# case. Empty without Git or outside a work tree; $null when Git could not say.
+function Get-GitKeptOutFiles {
+    param([Parameter(Mandatory = $true)][string]$Folder)
+    $kept = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $gitPath = Get-WorkTreeGit
+    if (-not $gitPath) { return , $kept }
+    $prefix = Invoke-GitRecords -GitPath $gitPath -Arguments @('-C', $tgt, 'rev-parse', '--show-prefix')
+    $skipped = Get-GitSkippedFiles
+    if ($null -eq $prefix -or $null -eq $skipped) { return $null }
+    $prefix = (@($prefix) -join '').TrimEnd([char]13, [char]10)
+    $ignored = Get-UntrackedStatusPaths -GitPath $gitPath -Prefix $prefix -Folder $Folder -Code '!!'
+    if ($null -eq $ignored) { return $null }
+    foreach ($path in $ignored) { [void]$kept.Add($path) }
+    $under = if ($Folder -eq '.') { '' } else { $Folder.TrimEnd('/') + '/' }
+    foreach ($path in $skipped) { if ($path.StartsWith($under, [StringComparison]::OrdinalIgnoreCase)) { [void]$kept.Add($path) } }
+    return , $kept
+}
+# The dirty-tree refusal says "Commit", which would take an earlier update's leftovers too, so before it they are kept
+# out of Git: the list's '*' is that refusal's one write, to the framework's own file. Returns the line it adds.
+function Protect-BackupResidue {
+    param([Parameter(Mandatory = $true)][string]$GitPath, [Parameter(Mandatory = $true)][int]$Count)
+    $list = '.claude/framework-update-backup/.gitignore'
+    $files = if ($Count -eq 1) { '1 file' } else { "$Count files" }
+    $keepOut = Get-BackupKeepOut
+    $why = $null; $wrote = $false; $visible = $Count
+    if ($keepOut.State -eq 'blocked') { $why = "$list $($keepOut.Reason), which this update never writes through" }
+    elseif ($keepOut.State -eq 'unwritable') { $why = "this update could not write $list ($($keepOut.Reason))" }
+    elseif ($keepOut.State -eq 'write') {
+        try { Write-BackupKeepOut -Bytes $keepOut.Bytes; $wrote = $true }
+        catch { $why = "this update could not write $list ($($_.Exception.Message))" }
+    }
+    if (-not $why) { $visible = Get-BackupVisibleCount -GitPath $GitPath }
+    if ($null -ne $visible -and $visible -eq 0) {
+        $change = if ($wrote) { "Before refusing, this update made its one change: '*' is now the last line of $list, so Git ignores" } else { 'Git ignores' }
+        # A list Git tracks now shows as changed, and the next run would refuse over it without this line.
+        $listed = if ($wrote -and (Get-BackupTracked).Contains($list)) { " Git tracks $list, so that change shows in git status: commit it with your own changes; it only adds a line that keeps files out of Git." } else { '' }
+        return "  $change the $files an earlier update left under that folder, which may hold copies of files you had gitignored; committing your own changes cannot take them.$listed Keep what you need from them under other paths, then delete the folder."
+    }
+    $done = if ($wrote) { "this update wrote '*' as the last line of $list, its one change, yet " } else { '' }
+    $seen = "Git can still commit $(if ($visible -eq 1) { '1 file' } else { "$visible files" }) under .claude/framework-update-backup/"
+    if ($null -eq $visible) { $seen = "Git could not say whether it ignores the $files an earlier update left under .claude/framework-update-backup/" }
+    $because = if ($why) { " ($why)" } else { '' }
+    return "  CANT-VERIFY: $done$seen$because, which may hold copies of files you had gitignored. Do not commit that folder: commit or stash only your own changes.$(if (-not $wrote) { ' Nothing was changed.' })"
+}
+
+# The Git preflight's refusal. A real run prints it and exits 4. A dry run changes nothing, so it keeps the line and unwinds
+# to the preflight's catch; the plan is still printed, then the line, and the dry run exits 4 as the real run would.
+$script:DryRunRefusal = @()
+function Stop-GitPreflight {
+    param([Parameter(Mandatory = $true)][string[]]$Line)
+    if ($WhatIf) { $script:DryRunRefusal = $Line; throw 'ATL-DRY-RUN-REFUSED' }
+    foreach ($text in $Line) { [Console]::Error.WriteLine($text) }
     exit 4
+}
+function Stop-UnverifiableGitPreflight {
+    Stop-GitPreflight -Line 'CANT-VERIFY: Git state for this update/brownfield target could not be verified safely. Unset Git routing variables, install or repair Git, or repair/remove corrupt repository metadata, then re-run the installer.'
 }
 
 # The opt-in pre-commit convenience net was never installer-owned: it lives under .git, outside the
@@ -889,20 +1190,379 @@ if ($legacyGitHookInspection.Kind -eq 'LEGACY') {
     $reconciliationMessages.Add("NOTICE: $($legacyGitHookInspection.Detail)")
 }
 
+# -Reinstall: the files to delete are exactly the ones the target's last commit holds, so Git is the only authority and
+# every question is asked before anything changes. It sits here, not beside the retirement plan, because the Git helpers
+# it uses are defined above and the wrapper loop below reads its result. Only a tracked file is ever deleted, one at a
+# time; an ignored or untracked file under a cleared folder is not in the commit, so it stays.
+$reinstallCommit = $null
+$reinstallSweep = New-Object System.Collections.Generic.List[string]
+$reinstallKept = New-Object System.Collections.Generic.List[string]
+if ($Reinstall) {
+    foreach ($name in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE')) {
+        if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($name, 'Process'))) {
+            [Console]::Error.WriteLine("CANT-VERIFY: -Reinstall cannot verify this target's Git state while the Git routing variable $name is set. Unset it, then re-run. Nothing was changed.")
+            exit 4
+        }
+    }
+    $reinstallGits = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($reinstallGits.Count -eq 0) {
+        [Console]::Error.WriteLine('ERROR: -Reinstall needs Git: it deletes the old framework files and keeps no backup, so the target''s last commit must hold them. Install Git, commit the target, then re-run. Nothing was changed.')
+        exit 4
+    }
+    $reinstallGit = [string]$reinstallGits[0].Source
+    $reinstallInside = Invoke-GitText -GitPath $reinstallGit -Arguments @('-C', $tgt, 'rev-parse', '--is-inside-work-tree')
+    if (-not ($reinstallInside.Started -and $reinstallInside.ExitCode -eq 0 -and $reinstallInside.Output -ceq 'true')) {
+        [Console]::Error.WriteLine("ERROR: -Reinstall needs a Git work tree: '$tgt' is not inside one, so no commit would hold the files it deletes. Commit the target to Git, then re-run. Nothing was changed.")
+        exit 4
+    }
+    $reinstallHead = Invoke-GitText -GitPath $reinstallGit -Arguments @('-C', $tgt, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')
+    if (-not ($reinstallHead.Started -and $reinstallHead.ExitCode -eq 0 -and $reinstallHead.Output -cmatch '^[0-9a-f]{40}$')) {
+        [Console]::Error.WriteLine('ERROR: -Reinstall needs a commit: this repository has no commit yet, so nothing would hold the files it deletes. Commit the target, then re-run. Nothing was changed.')
+        exit 4
+    }
+    $reinstallCommit = $reinstallHead.Output
+    $cantList = 'CANT-VERIFY: Git could not list the files it tracks in this target, so -Reinstall cannot tell which files your last commit holds. Repair Git, then re-run. Nothing was changed.'
+    # No pathspec: one beyond a symbolic link makes Git fail. Each record is '<mode> <sha> <stage><TAB><path>', the path
+    # relative to the target.
+    $reinstallRecords = Invoke-GitRecords -GitPath $reinstallGit -Arguments @('-C', $tgt, 'ls-files', '-z', '--stage')
+    if ($null -eq $reinstallRecords) { [Console]::Error.WriteLine($cantList); exit 4 }
+    $reinstallSkipped = Get-GitSkippedFiles
+    if ($null -eq $reinstallSkipped) { [Console]::Error.WriteLine($cantList); exit 4 }
+    $trackedModes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+    $trackedBlobs = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+    foreach ($record in @($reinstallRecords)) {
+        $tab = $record.IndexOf("`t")
+        if ($tab -lt 1) { continue }
+        $trackedMode = $record.Substring(0, $tab).Split(' ')[0]
+        $trackedPath = $record.Substring($tab + 1)
+        $trackedBlobs[$trackedPath] = $record.Substring(0, $tab).Split(' ')[1]
+        # A path with several records (unmerged) keeps a submodule or link mode if any record has one.
+        if (-not $trackedModes.ContainsKey($trackedPath) -or $trackedMode -in @('160000', '120000')) { $trackedModes[$trackedPath] = $trackedMode }
+    }
+    $sweepRoots = @('.claude', '.github/instructions', '.github/chatmodes', '.github/skills', '.agents/skills', 'tests/hooks')
+    foreach ($root in $sweepRoots) {
+        $rootReparse = Get-ReparsePointAncestor -Path (Get-ContainedTargetPath -Relative $root)
+        if ($rootReparse) {
+            [Console]::Error.WriteLine("ERROR: Refusing reinstall deletion '$root': target path traverses reparse/symlink '$rootReparse'. Remove the link, then re-run. Nothing was changed.")
+            exit 3
+        }
+    }
+    $sweepPrefixes = @('.claude/', '.github/instructions/', '.github/chatmodes/', '.github/skills/', '.agents/skills/', 'tests/hooks/')
+    $sweepOwned = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $incoming.Entries) { if ([string]$entry.ownership -ceq 'framework-owned/overwritten') { [void]$sweepOwned.Add([string]$entry.path) } }
+    $sweepLedger = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($retiredPath in $retirementLedger.Keys) { [void]$sweepLedger.Add([string]$retiredPath) }
+    # Kept whole: protected files, persistent state, the stamp (written last, as in any update, so an interrupted
+    # reinstall still carries the old one) and the brownfield archive.
+    $sweepExempt = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($exempt in @($protected) + @($persistentCopyIfAbsent) + @('.claude/adoption-pending.json', '.claude/framework-version.json')) { [void]$sweepExempt.Add($exempt) }
+    $trackedSorted = [string[]]@($trackedModes.Keys)
+    [Array]::Sort($trackedSorted, [StringComparer]::Ordinal)
+    foreach ($trackedPath in $trackedSorted) {
+        if ($sweepExempt.Contains($trackedPath) -or $trackedPath.StartsWith('docs/pre-adoption/', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $inRoot = $false
+        foreach ($prefix in $sweepPrefixes) { if ($trackedPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $inRoot = $true; break } }
+        if (-not ($inRoot -or $sweepOwned.Contains($trackedPath) -or $sweepLedger.Contains($trackedPath))) { continue }
+        if ($trackedModes[$trackedPath] -ceq '160000') {
+            [Console]::Error.WriteLine("ERROR: Refusing reinstall: '$trackedPath' is a Git submodule, and -Reinstall deletes only files your last commit holds. Move it out of that folder, then re-run. Nothing was changed.")
+            exit 4
+        }
+        if ($trackedModes[$trackedPath] -ceq '120000') {
+            [Console]::Error.WriteLine("ERROR: Refusing reinstall deletion '$trackedPath': it is a symbolic link, which the installer never reads or deletes through. Remove the link, then re-run. Nothing was changed.")
+            exit 3
+        }
+        if ($reinstallSkipped.Contains($trackedPath)) {
+            # One update-index naming both --no- options clears only one flag, so each has its own command (a no-op without it).
+            $pasted = { param([string]$Text) if ($Text -cmatch '^[A-Za-z0-9_./-]+$') { $Text } else { "'" + $Text.Replace("'", "''") + "'" } }
+            $updateIndex = "git -C $(& $pasted $tgt) update-index"
+            [Console]::Error.WriteLine("ERROR: Refusing reinstall: Git is told not to see local changes to '$trackedPath' (skip-worktree or assume-unchanged), so its bytes may differ from commit $reinstallCommit, and -Reinstall would delete them. Clear the flag with both  $updateIndex --no-skip-worktree -- $(& $pasted $trackedPath)  and  $updateIndex --no-assume-unchanged -- $(& $pasted $trackedPath)  (one command naming both options clears only one), commit or discard the change, then re-run. Nothing was changed.")
+            exit 4
+        }
+        try { $sweepFull = Get-ContainedTargetPath -Relative $trackedPath }
+        catch {
+            [Console]::Error.WriteLine("ERROR: Refusing reinstall deletion '$trackedPath': $($_.Exception.Message). Nothing was changed.")
+            exit 3
+        }
+        $sweepReparse = Get-ReparsePointAncestor -Path $sweepFull
+        if ($sweepReparse) {
+            [Console]::Error.WriteLine("ERROR: Refusing reinstall deletion '$trackedPath': target path traverses reparse/symlink '$sweepReparse'. Remove the link, then re-run. Nothing was changed.")
+            exit 3
+        }
+        # Absent on disk (a sparse checkout): nothing to delete. Any other failure to look is not absence.
+        try { $sweepEntry = Get-LiteralItem -Path $sweepFull }
+        catch [Management.Automation.ItemNotFoundException] { continue }
+        catch {
+            [Console]::Error.WriteLine("CANT-VERIFY: -Reinstall could not examine '$trackedPath': $($_.Exception.Message). Nothing was changed.")
+            exit 4
+        }
+        if ($sweepEntry.PSIsContainer) {
+            [Console]::Error.WriteLine("ERROR: Refusing reinstall deletion '$trackedPath': Git tracks it as a file but it is not a regular file. Nothing was changed.")
+            exit 3
+        }
+        $reinstallSweep.Add($trackedPath)
+    }
+    # What stays under the cleared folders: files on disk that are not swept and that Git does not track. A breadth-first
+    # walk (as Add-BoundedReferenceDirectory) that lists nothing through a link, reporting the link itself as kept.
+    $sweepSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($swept in $reinstallSweep) { [void]$sweepSet.Add($swept) }
+    $reinstallTracked = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($trackedPath in $trackedModes.Keys) { [void]$reinstallTracked.Add($trackedPath) }
+    foreach ($root in $sweepRoots) {
+        $rootEntry = Get-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative $root) -ErrorAction SilentlyContinue
+        if ($null -eq $rootEntry -or -not $rootEntry.PSIsContainer) { continue }
+        $walk = New-Object System.Collections.Generic.Queue[string]
+        $walk.Enqueue($rootEntry.FullName)
+        while ($walk.Count -gt 0) {
+            $walkDir = $walk.Dequeue()
+            try { $walkChildren = @(Get-ChildItem -Force -LiteralPath $walkDir -ErrorAction Stop) } catch { continue }
+            foreach ($child in $walkChildren) {
+                $childRelative = $child.FullName.Substring($tgt.Length).TrimStart('\', '/') -replace '\\', '/'
+                if (Test-IsLinkEntry $child) {
+                    if (-not $sweepSet.Contains($childRelative) -and -not $reinstallTracked.Contains($childRelative)) { $reinstallKept.Add($childRelative) }
+                } elseif ($child.PSIsContainer) {
+                    $walk.Enqueue($child.FullName)
+                } elseif (-not $sweepSet.Contains($childRelative) -and -not $reinstallTracked.Contains($childRelative) -and $childRelative -ine '.claude/framework-version.json') {
+                    $reinstallKept.Add($childRelative)
+                }
+            }
+        }
+    }
+    $reinstallKept.Sort([StringComparer]::Ordinal)
+    # The copy overwrites every shipped path, and -Reinstall saves no copy first: a file there that the commit does not
+    # hold (ignored, or tracked with changes Git is told not to see) and that differs from this release would be lost.
+    $reinstallUnheld = New-Object System.Collections.Generic.List[string]
+    foreach ($relative in $incomingPaths) {
+        if ($relative -in $protected -or $relative -in $copyIfAbsent -or $relative -ieq '.claude/framework-version.json') { continue }
+        if ($reinstallTracked.Contains($relative) -and -not $reinstallSkipped.Contains($relative)) { continue }
+        $unheldPath = Get-ContainedTargetPath -Relative $relative
+        # A link or a folder on the path is refused by the write plan below, before any change.
+        if (Get-ReparsePointAncestor -Path $unheldPath) { continue }
+        if (-not (Test-Path -LiteralPath $unheldPath -PathType Leaf)) { continue }
+        try { $unheldSame = (Get-LfSha256 -Bytes ([IO.File]::ReadAllBytes($unheldPath))) -ceq (Get-LfSha256 -Bytes ([IO.File]::ReadAllBytes((Join-Path $src $relative)))) }
+        catch {
+            [Console]::Error.WriteLine("CANT-VERIFY: '$relative' could not be read to decide whether -Reinstall would overwrite content your last commit does not hold. Make it readable or move it aside, then re-run. Nothing was changed.")
+            exit 4
+        }
+        if (-not $unheldSame) { $reinstallUnheld.Add($relative) }
+    }
+    if ($reinstallUnheld.Count -gt 0) {
+        [Console]::Error.WriteLine("ERROR: Refusing reinstall: this release would overwrite $($reinstallUnheld.Count) file(s) whose content commit $reinstallCommit does not hold (Git ignores them, or is told not to see their changes), and -Reinstall writes no backup: $($reinstallUnheld -join ', '). Move them out of the repository or commit them, then re-run. Nothing was changed.")
+        exit 4
+    }
+    # A clean status is not proof that the commit holds a file's bytes: a clean filter hides lines from Git, and a
+    # same-size edit with its old timestamp is never re-read. Each file this run deletes or rewrites must equal what
+    # checking out the commit writes: its raw bytes hash to the blob, or they equal the blob as the checkout filters it.
+    function Invoke-ReinstallGitBytes {
+        param([Parameter(Mandatory = $true)][string[]]$Arguments)
+        $start = New-Object Diagnostics.ProcessStartInfo
+        $start.FileName = $reinstallGit
+        $start.Arguments = @($Arguments | ForEach-Object { ConvertTo-NativeArgument -Value $_ }) -join ' '
+        $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+        foreach ($name in $script:GitPathspecSwitches) { [void]$start.EnvironmentVariables.Remove($name) }
+        try {
+            $process = [Diagnostics.Process]::Start($start)
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $bytes = New-Object IO.MemoryStream
+            $process.StandardOutput.BaseStream.CopyTo($bytes)
+            $process.WaitForExit(); [void]$stderr.Result
+            if ($process.ExitCode -ne 0) { return $null }
+        } catch { return $null }
+        return , $bytes.ToArray()
+    }
+    $heldCheck = @($reinstallSweep) + @(@('CLAUDE.md', 'AGENTS.md') | Where-Object { $trackedBlobs.ContainsKey($_) -and -not (Get-ReparsePointAncestor -Path (Get-ContainedTargetPath -Relative $_)) -and (Test-Path -LiteralPath (Get-ContainedTargetPath -Relative $_) -PathType Leaf) })
+    $reinstallDiffers = New-Object System.Collections.Generic.List[string]
+    for ($at = 0; $at -lt $heldCheck.Count; $at += 50) {
+        $chunk = @($heldCheck[$at..([Math]::Min($at + 49, $heldCheck.Count - 1))])
+        $rawHashes = Invoke-GitRecords -GitPath $reinstallGit -Arguments (@('-C', $tgt, 'hash-object', '--no-filters', '--') + $chunk)
+        $rawLines = if ($null -eq $rawHashes) { @() } else { @((@($rawHashes) -join '') -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+        for ($i = 0; $i -lt $chunk.Count; $i++) {
+            if ($rawLines.Count -eq $chunk.Count -and $rawLines[$i] -ceq $trackedBlobs[$chunk[$i]]) { continue }
+            $checkedOut = Invoke-ReinstallGitBytes -Arguments @('-C', $tgt, 'cat-file', '--filters', "HEAD:./$($chunk[$i])")
+            try { $onDisk = [IO.File]::ReadAllBytes((Get-ContainedTargetPath -Relative $chunk[$i])) } catch { $onDisk = $null }
+            if ($null -eq $checkedOut -or $null -eq $onDisk) {
+                [Console]::Error.WriteLine("CANT-VERIFY: -Reinstall could not compare '$($chunk[$i])' with commit $reinstallCommit, so it cannot show the commit holds what it would delete. Repair Git or make the file readable, then re-run. Nothing was changed.")
+                exit 4
+            }
+            if (-not [string]::Equals([Convert]::ToBase64String($checkedOut), [Convert]::ToBase64String($onDisk), [StringComparison]::Ordinal)) { $reinstallDiffers.Add($chunk[$i]) }
+        }
+    }
+    if ($reinstallDiffers.Count -gt 0) {
+        [Console]::Error.WriteLine("ERROR: Refusing reinstall: $($reinstallDiffers.Count) file(s) on disk differ from commit $reinstallCommit although git status shows them unchanged (a clean filter keeps part of them out of Git, or Git has not noticed an edit), and -Reinstall would delete or rewrite them with no backup: $($reinstallDiffers -join ', '). Copy what you need out of the repository; to take the commit's version instead, delete the file, then run  git checkout $reinstallCommit -- <path>  (Git skips a file it believes unchanged). Then re-run. Nothing was changed.")
+        exit 4
+    }
+    # The consumer-owned pre-commit hook may still run a helper the sweep would delete: keep it, as an update does.
+    if ($legacyGitHookInspection.Kind -in @('LEGACY', 'CANT-VERIFY')) {
+        foreach ($dependency in $legacyGitHookInspection.Dependencies) {
+            $at = -1
+            for ($i = 0; $i -lt $reinstallSweep.Count; $i++) { if ($reinstallSweep[$i] -ieq $dependency) { $at = $i; break } }
+            if ($at -ge 0) {
+                $keptDependency = $reinstallSweep[$at]
+                $reinstallSweep.RemoveAt($at)
+                $reconciliationMessages.Add("MIGRATION: -Reinstall kept '$keptDependency': the consumer-owned .git/hooks/pre-commit may still run it. Remove or replace that hook, then delete '$keptDependency'.")
+            }
+        }
+    }
+    $reinstallSweep.Sort([StringComparer]::Ordinal)
+}
+
+# .agents/skills is shared with other agents, so a team's own skill can sit at a workflow wrapper's
+# path. A link or a file where the wrapper needs a folder is the team's in every mode: kept, since the
+# installer never writes through a link. Otherwise a fresh install archives a colliding file, and an
+# update decides by content and history: a file without the sentence naming its command as the single
+# source of truth is the team's, kept on every update; one with it repeats the framework's prompt or
+# wrapper and is replaced, but saved first when the previous manifest did not own the path. A kept
+# path stays out of the manifest this run writes, so an owned path is one the framework wrote.
+$teamSkillPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+# Every file this update saves before replacing it: wrappers below, other files the framework did not write further down.
+$updateBackups = New-Object System.Collections.Generic.List[object]
+$priorManifest = if (Test-Path -LiteralPath 'variable:previous') { $previous } else { $null }
+$runName = if ($updateMode) { 'update' } else { 'install' }
+# A link at the backup path, symbolic or hard, may be the file itself, so it never counts as a save.
+function Test-HeldBytes {
+    param([string]$Relative, [byte[]]$Bytes)
+    $held = $null
+    $heldItem = Get-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative $Relative) -ErrorAction SilentlyContinue
+    if ($null -eq $heldItem -or (Test-IsLinkEntry $heldItem) -or [string]$heldItem.LinkType -eq 'HardLink') { return $false }
+    try { $held = [IO.File]::ReadAllBytes($heldItem.FullName) } catch { return $false }
+    return [string]::Equals([Convert]::ToBase64String($held), [Convert]::ToBase64String($Bytes), [StringComparison]::Ordinal)
+}
+# A saved copy must never load as a live skill, command, agent, instruction, ignore or attribute file, nor be a live
+# repository: agents read a .claude, .agents or .github folder nested anywhere, and Git a nested .gitignore,
+# .gitattributes or .git. So below a save root a name starting with '.' gains a leading '_', and so does one already
+# starting with '_', which keeps two paths from ever saving to one name.
+function ConvertTo-SavedRelative {
+    param([string]$Relative)
+    return (@($Relative.Split('/') | ForEach-Object { if ($_ -match '^[._]') { "_$_" } else { $_ } }) -join '/')
+}
+# The name beside $Relative for content $Bytes: its SHA-256 (16 hex digits) before the extension.
+function ConvertTo-DigestRelative {
+    param([string]$Relative, [byte[]]$Bytes)
+    $folder = $Relative.Substring(0, $Relative.LastIndexOf('/') + 1)
+    $leaf = $Relative.Substring($folder.Length)
+    $digest = (Get-Sha256Hex -Bytes $Bytes).Substring(0, 16)
+    $dot = $leaf.LastIndexOf('.')
+    return $folder + $(if ($dot -gt 0) { $leaf.Substring(0, $dot) + ".$digest" + $leaf.Substring($dot) } else { "$leaf.$digest" })
+}
+# Where an update saves a file before replacing it. An earlier run's copy (a re-run after a failed save) counts as
+# saved. A different file at $Preferred, or a path Git tracks there, is never written: this copy goes beside it, named
+# by its own SHA-256, and State 'taken' means that name holds other content or is tracked too. A link on the save path
+# is refused, never read through.
+function Find-UpdateBackup {
+    param([string]$Preferred, [byte[]]$Bytes)
+    if (Get-ReparsePointAncestor -Path (Get-ContainedTargetPath -Relative $Preferred)) { [void](Assert-SafeTargetMutation -Relative $Preferred) }
+    $tracked = Get-BackupTracked
+    $relative = $Preferred
+    if (-not (Test-HeldBytes -Relative $relative -Bytes $Bytes) -and
+        ($tracked.Contains($relative) -or $null -ne (Get-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative $relative) -ErrorAction SilentlyContinue))) {
+        $relative = ConvertTo-DigestRelative -Relative $relative -Bytes $Bytes
+    }
+    $state = 'taken'
+    if (Test-HeldBytes -Relative $relative -Bytes $Bytes) { $state = 'saved' }
+    elseif (-not $tracked.Contains($relative) -and $null -eq (Get-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative $relative) -ErrorAction SilentlyContinue)) { $state = 'free' }
+    return [pscustomobject]@{ Relative = $relative; State = $state }
+}
+# A copy the skill backup or the layout move saves never goes onto a path Git tracks: it goes beside it under its
+# SHA-256 name, untracked and so kept out by '*'. Refuses before any change when that name is tracked too.
+function Get-UntrackedSaveRelative {
+    param([string]$Relative, [string]$Source)
+    $tracked = Get-BackupTracked
+    if (-not $tracked.Contains($Relative)) { return $Relative }
+    $beside = $null
+    try { $beside = ConvertTo-DigestRelative -Relative $Relative -Bytes ([IO.File]::ReadAllBytes($Source)) } catch { $beside = $null }
+    if ($null -eq $beside -or $tracked.Contains($beside)) {
+        [Console]::Error.WriteLine("ERROR: Refusing update: Git tracks $Relative, where this update must save a copy of a file of yours, and its name beside it is tracked too or the file could not be read; '*' hides only what Git does not track. Untrack the folder (git rm -r --cached .claude/framework-update-backup, then commit), then re-run the update. Nothing was changed.")
+        exit 3
+    }
+    return $beside
+}
+foreach ($relative in $incomingPaths) {
+    $agentsSkill = [regex]::Match($relative, '^\.agents/skills/([a-z0-9-]+)/SKILL\.md$')
+    if (-not $agentsSkill.Success) { continue }
+    $workflow = $agentsSkill.Groups[1].Value
+    $blocker = $null
+    $blockerIsLink = $false
+    foreach ($onPath in '.agents', '.agents/skills', ".agents/skills/$workflow", $relative) {
+        $item = Get-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative $onPath) -ErrorAction SilentlyContinue
+        if ($null -eq $item) { break }
+        $blockerIsLink = (Test-IsLinkEntry $item)
+        if ($blockerIsLink -or ($onPath -cne $relative -and -not $item.PSIsContainer)) { $blocker = $onPath; break }
+    }
+    # Under -Reinstall a tracked file the sweep deletes is not the team's to keep.
+    if ($blocker -and $Reinstall -and -not $blockerIsLink -and $reinstallSweep.Contains($blocker)) { $blocker = $null }
+    if ($blocker) {
+        [void]$teamSkillPaths.Add($relative)
+        if ($blockerIsLink) {
+            $reconciliationMessages.Add("CANT-VERIFY: '$blocker' is a link, which the $runName never writes through, so it kept the link and did not install $relative. To get the framework's /$workflow in VS Code, copy that wrapper from the framework to where the link leads, or replace the link with a folder, then re-run the $runName.")
+        } else {
+            $reconciliationMessages.Add("CANT-VERIFY: '$blocker' is a file where the framework's /$workflow wrapper needs a folder, so the $runName kept it and did not install $relative. To get the framework's /$workflow in VS Code, move that file elsewhere, then re-run the $runName.")
+        }
+        continue
+    }
+    if (-not $updateMode -or $Reinstall) { continue }
+    $destination = Get-ContainedTargetPath -Relative $relative
+    if ($null -eq (Get-Item -Force -LiteralPath $destination -ErrorAction SilentlyContinue)) { continue }
+    $existingBytes = $null
+    $existingText = $null
+    try {
+        $existingBytes = [IO.File]::ReadAllBytes($destination)
+        $existingText = [Text.UTF8Encoding]::new($false, $true).GetString($existingBytes)
+    } catch { $existingText = $null }
+    if ($null -eq $existingText -or -not $existingText.Contains('`.claude/commands/' + $workflow + '.md` is the single source of truth')) {
+        [void]$teamSkillPaths.Add($relative)
+        $reconciliationMessages.Add("CANT-VERIFY: '$relative' is not the framework's /$workflow wrapper, so the update kept it and did not install the wrapper there. To get the framework's /$workflow in VS Code, move your skill to another folder, then re-run the update.")
+        continue
+    }
+    $incomingText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes((Join-Path $src $relative)))
+    if ([string]::Equals($existingText.Replace("`r`n", "`n"), $incomingText.Replace("`r`n", "`n"), [StringComparison]::Ordinal)) { continue }
+    if ($null -ne $priorManifest -and $priorManifest.ByPath.ContainsKey($relative)) { continue }
+    $backup = Find-UpdateBackup -Preferred ".claude/framework-update-backup/agents-skills/$workflow/SKILL.md" -Bytes $existingBytes
+    if ($backup.State -eq 'saved') {
+        $reconciliationMessages.Add("NOTICE: '$relative' is already saved at $($backup.Relative), so the update installs the framework's /$workflow wrapper there. Keep any change you need in AGENTS.md or a project skill.")
+        continue
+    }
+    if ($backup.State -eq 'taken') {
+        [Console]::Error.WriteLine("ERROR: Refusing update: '$relative' must be saved before the framework's /$workflow wrapper replaces it, and both $(".claude/framework-update-backup/agents-skills/$workflow/SKILL.md") and $($backup.Relative) already hold other content. Move them out of .claude/framework-update-backup/agents-skills/$workflow/, then re-run the update. Nothing was changed.")
+        exit 3
+    }
+    $updateBackups.Add([pscustomobject]@{ Source = $destination; Relative = $backup.Relative; SourceRelative = $relative })
+    $unowned = if ($null -eq $priorManifest) { 'there is no usable previous framework-ownership.json' } else { 'the previous framework-ownership.json does not list it' }
+    $reconciliationMessages.Add("NOTICE: '$relative' holds the framework's /$workflow text, but $unowned, so the update saves it to $($backup.Relative), then installs the wrapper. Keep any change you need in AGENTS.md or a project skill.")
+}
+
 # A retirement can delete only where the immediately previous manifest grants authority. That
 # limitation must not hide high-risk residuals on later updates after the new manifest no longer
 # owns them. Inspect exact ledger paths read-only; this diagnostic grants no deletion authority.
-if ($updateMode) {
+if ($updateMode -and -not $Reinstall) {
     foreach ($retiredPath in @($retirementLedger.Keys | Sort-Object)) {
         $isGitHubSkill = $retiredPath -match '^\.github/skills/([^/]+)/'
         $slug = if ($isGitHubSkill) { $Matches[1] } else { $null }
+        $isRetiredClaudeSkill = $retiredPath -match '^\.claude/skills/([^/]+)/SKILL\.md$'
+        $claudeSkillSlug = if ($isRetiredClaudeSkill) { $Matches[1] } else { $null }
         $isRetiredSyncScript = $retiredPath -in @('scripts/sync-agent-files.ps1', 'scripts/sync-agent-files.sh')
         $isRetiredGitHookHelper = $retiredPath -in $legacyGitHookRetiredDependencies
+        $isRetiredPrompt = $retiredPath -match '^\.github/prompts/([a-z0-9-]+)\.prompt\.md$'
+        $promptWorkflow = if ($isRetiredPrompt) { $Matches[1] } else { $null }
+        # Renamed, not dropped: Copilot CLI and Claude Code each ship a built-in /security-review.
+        $isRenamedSecurityReview = $retiredPath -cin @('.claude/commands/security-review.md', '.agents/skills/security-review/SKILL.md')
+        # Its prompt file, retired in 0.94.0, now names the renamed wrapper in the two prompt arms below.
+        if ($promptWorkflow -ceq 'security-review') { $promptWorkflow = 'security-gate' }
         # Every retained retired path is reported. This was an allow-list of five categories, so a
         # path retired in any later release was preserved in silence -- and each new retirement had
         # to remember to add itself, which is the same shape of defect the list was added to fix.
         # Specific advice below still wins where it exists; the generic arm covers the rest.
-        if ($deletePlan.Contains($retiredPath)) { continue }
+        if ($deletePlan.Contains($retiredPath)) {
+            # A retired skill's folder can hold consumer files and protected AGENTS.md can still name it;
+            # neither is the installer's to change, so say what remains. A plain /rebootstrap stops when only
+            # framework-owned paths changed, so name the forced run.
+            if ($isRetiredClaudeSkill) {
+                $reconciliationMessages.Add("NOTICE: framework skill '$claudeSkillSlug' was retired in $($retirementLedger[$retiredPath].Version); this update removes its unmodified SKILL.md. Other files in .claude/skills/$claudeSkillSlug/ are yours: they stay, or move to .claude/disabled-skills/$claudeSkillSlug/ when LEARNINGS.md disables that skill, and /rebootstrap full reads a references/project-pattern.md that stays there as a lead for a project skill. Remove the '$claudeSkillSlug' line from AGENTS.md > Common Tasks, or run /rebootstrap full to reconcile it.")
+            }
+            if ($isRenamedSecurityReview) {
+                $reconciliationMessages.Add("NOTICE: this update removes the unmodified '$retiredPath': this framework's /security-review is now /security-gate (.claude/commands/security-gate.md). Type /security-gate; in Copilot CLI and Claude Code, /security-review now runs the host's own built-in security review.")
+            }
+            continue
+        }
         $candidate = Get-ContainedTargetPath -Relative $retiredPath
         try { $entry = Get-LiteralItem -Path $candidate }
         catch [Management.Automation.ItemNotFoundException] { continue }
@@ -917,6 +1577,17 @@ if ($updateMode) {
         }
         if ($isGitHubSkill) {
             $reconciliationMessages.Add("CANT-VERIFY: retained retired path '$retiredPath' was not deleted; it may shadow canonical .claude/skills/$slug. Move intentional customization to .claude/skills/$slug and remove the retained GitHub copy after review.")
+        } elseif ($isRetiredClaudeSkill) {
+            # The ledger is shared by every stack, so a file here may be a team's own skill at a generic name.
+            # A /bootstrap draft says so in its frontmatter; anything else may be the former framework recipe.
+            $isDiscoveredSkill = $false
+            if (-not $entry.PSIsContainer) {
+                try { $isDiscoveredSkill = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($candidate)) -match '(?m)^origin:\s*discovered\s*$' }
+                catch { $isDiscoveredSkill = $false }
+            }
+            if (-not $isDiscoveredSkill) {
+                $reconciliationMessages.Add("CANT-VERIFY: '$retiredPath' sits at the slug of a framework skill retired in $($retirementLedger[$retiredPath].Version) and loads as a skill, unless LEARNINGS.md disables '$claudeSkillSlug', in which case this update moves .claude/skills/$claudeSkillSlug/ to .claude/disabled-skills/$claudeSkillSlug/. If it is that former framework recipe, remove it after review together with the '$claudeSkillSlug' line in AGENTS.md > Common Tasks; a skill your team wrote can stay, with its line. Other files in that folder are yours.")
+            }
         } elseif ($isRetiredSyncScript) {
             $reconciliationMessages.Add("CANT-VERIFY: retained retired path '$retiredPath' was not deleted; running it may recreate higher-priority .github/skills shadows. Do not run it; migrate or retire it after review.")
         } elseif ($isRetiredGitHookHelper) {
@@ -927,6 +1598,16 @@ if ($updateMode) {
             $reconciliationMessages.Add("CANT-VERIFY: retained retired generator '$retiredPath' remains. The generated architecture view is retired and has no replacement command; its output loaded third-party script from the network each time it was opened. Read docs/ARCHITECTURE.md directly, then remove this generator and any page it produced after review.")
         } elseif ($retiredPath.StartsWith('docs/presentation/', [StringComparison]::Ordinal)) {
             $reconciliationMessages.Add("CANT-VERIFY: retained retired presentation file '$retiredPath' remains. The deck is no longer installed; the current copy is in '$(Join-Path $src 'presentation')'. Delete '$retiredPath' after review.")
+        } elseif ($isRetiredPrompt -and $teamSkillPaths.Contains(".agents/skills/$promptWorkflow/SKILL.md")) {
+            $reconciliationMessages.Add("CANT-VERIFY: retained retired prompt file '$retiredPath' remains, and the update kept your own skill, file or link at .agents/skills/$promptWorkflow or above it, so the framework's wrapper for /$promptWorkflow is not installed there; VS Code's Copilot harness does not load prompt files. Keep any change you need in AGENTS.md or a project skill, then delete the prompt file after review.")
+        } elseif ($isRetiredPrompt -and $incoming.ByPath.ContainsKey(".agents/skills/$promptWorkflow/SKILL.md")) {
+            # These prompts were replaced, not dropped: the generic arm below would say there is no replacement.
+            $reconciliationMessages.Add("CANT-VERIFY: retained retired prompt file '$retiredPath' remains. Its workflow now ships as the skill .agents/skills/$promptWorkflow/SKILL.md, which runs .claude/commands/$promptWorkflow.md, and VS Code's Copilot harness does not load prompt files. Keep any change you need in AGENTS.md or a project skill, because an update replaces framework files, then delete the prompt file after review; a prompt your team wrote itself, rather than edited, can stay.")
+        } elseif ($retiredPath -eq 'NOTICE-ai-tech-lead.md') {
+            # Not a command: a notice the team edited or wrote is theirs, so the generic remove-it advice does not fit.
+            $reconciliationMessages.Add("NOTICE: '$retiredPath' remains because it differs from every notice this framework shipped. The framework no longer ships a notice; the file is yours to keep or delete.")
+        } elseif ($isRenamedSecurityReview) {
+            $reconciliationMessages.Add("CANT-VERIFY: retained retired path '$retiredPath' remains. This framework's /security-review is now /security-gate (.claude/commands/security-gate.md); the old command file and its Copilot wrapper are both retired, and an update removes each unmodified copy, so a kept wrapper can point at a command file that is gone. On Copilot CLI a skill kept under the old name also shares that name with the CLI's built-in security agent, which the agent may run instead. If this is the framework's former file with your edits, keep any change you need in AGENTS.md or a project skill, then delete it after review; a skill your team wrote itself can stay under another name.")
         } else {
             $twin = if ($retiredPath.EndsWith('.sh', [StringComparison]::OrdinalIgnoreCase)) {
                 $retiredPath.Substring(0, $retiredPath.Length - 3) + '.ps1'
@@ -945,9 +1626,18 @@ if ($updateMode) {
 # exact current-release retirements and a concrete replacement before the WhatIf boundary so dry-run
 # and apply classify the same bytes. Enumeration is bounded and never follows reparse points.
 $retiredReferenceReplacements = @{}
+$retiredReferenceNotes = @{}
 if ($updateMode -and (Compare-ReleaseVersion -Left $incomingVersion -Right '0.83.0') -ge 0) {
     $retiredReferenceReplacements['install.sh'] = "$followUpPowerShell install.ps1"
     $retiredReferenceReplacements['scripts/install.sh'] = "$followUpPowerShell scripts/install.ps1"
+}
+if ($updateMode) {
+    # Renamed, not dropped. Not gated on the incoming version like the ledger loop below: once
+    # this installer replaces the framework's files, the old name reaches only a host's built-in command.
+    # The successor is bare: a replacement that still held the old name would be reported again once applied.
+    $retiredReferenceReplacements['/security-review'] = '/security-gate'
+    $retiredReferenceReplacements['.claude/commands/security-review.md'] = '.claude/commands/security-gate.md'
+    $retiredReferenceNotes['/security-review'] = ' Leave a dated history entry, or a mention that deliberately names the host''s own built-in command of the old name, as it is.'
 }
 foreach ($retiredPath in $(if ($updateMode) { @($retirementLedger.Keys) } else { @() })) {
     # Keep diagnostics cumulative: a consumer may skip the release that first retired the path.
@@ -989,7 +1679,7 @@ function Add-BoundedReferenceDirectory {
     try { $rootEntry = Get-LiteralItem -Path $directory }
     catch [Management.Automation.ItemNotFoundException] { return }
     catch { $reconciliationMessages.Add("CANT-VERIFY: protected reference directory '$Relative' could not be examined; no stale-command conclusion was inferred."); return }
-    if (($rootEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $rootEntry.PSIsContainer) {
+    if ((Test-IsLinkEntry $rootEntry) -or -not $rootEntry.PSIsContainer) {
         $reconciliationMessages.Add("CANT-VERIFY: protected reference directory '$Relative' is linked or not a directory; it was not traversed.")
         return
     }
@@ -1005,7 +1695,7 @@ function Add-BoundedReferenceDirectory {
         }
         foreach ($child in $children) {
             $childRelative = $child.FullName.Substring($tgt.Length).TrimStart('\', '/') -replace '\\', '/'
-            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            if (Test-IsLinkEntry $child) {
                 $reconciliationMessages.Add("CANT-VERIFY: protected reference candidate '$childRelative' is a reparse/symlink and was not followed.")
                 continue
             }
@@ -1041,7 +1731,7 @@ foreach ($relative in @($protectedReferenceCandidates | Sort-Object)) {
     foreach ($retiredPath in @($retiredReferenceReplacements.Keys | Sort-Object)) {
         $pattern = '(?i)(?<![A-Za-z0-9_./-])(?:\./)?' + [regex]::Escape($retiredPath) + '(?=$|[\s"''`(){}\[\],;:])'
         if ($content -match $pattern) {
-            $reconciliationMessages.Add("MIGRATION: protected consumer carrier '$relative' names retired framework path '$retiredPath'. It was not overwritten; replace that reference with: $($retiredReferenceReplacements[$retiredPath]).")
+            $reconciliationMessages.Add("MIGRATION: protected consumer carrier '$relative' names retired framework path '$retiredPath'. It was not overwritten; replace that reference with: $($retiredReferenceReplacements[$retiredPath]).$($retiredReferenceNotes[$retiredPath])")
         }
     }
 }
@@ -1049,45 +1739,58 @@ foreach ($relative in @($protectedReferenceCandidates | Sort-Object)) {
 # Git is optional for a plain target, but repository evidence or redirected Git state must never be
 # reinterpreted as non-Git. Refuse before mutation unless Git authoritatively identifies the target
 # and its porcelain status can be read through the selected target path.
-if (-not $WhatIf -and ($adoptMode -or $updateMode)) {
-    foreach ($name in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE')) {
-        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
-        if ($null -ne $value -and $value.Length -gt 0) { Stop-UnverifiableGitPreflight }
-    }
-
-    try { $repositoryEvidence = Test-GitRepositoryEvidence -Path $tgt }
-    catch { Stop-UnverifiableGitPreflight }
-
-    $gitCommands = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($gitCommands.Count -eq 0) {
-        if ($repositoryEvidence) { Stop-UnverifiableGitPreflight }
-    } else {
-        $gitPath = [string]$gitCommands[0].Source
-        $probe = Invoke-GitText -GitPath $gitPath -Arguments @('-C', $tgt, 'rev-parse', '--is-inside-work-tree')
-        if ($probe.Started -and $probe.ExitCode -eq 0) {
-            if ($probe.Output -cne 'true') { Stop-UnverifiableGitPreflight }
-            $status = Invoke-GitText -GitPath $gitPath -Arguments @('--no-optional-locks', '-C', $tgt, 'status', '--porcelain=v1', '--untracked-files=all')
-            if (-not $status.Started -or $status.ExitCode -ne 0) {
-                [Console]::Error.WriteLine('CANT-VERIFY: Git identified this target as a worktree, but its status could not be read. Commit, stash, or copy local changes, then repair Git and re-run the installer.')
-                exit 4
-            }
-            if ($status.RecordCount -gt 0) {
-                if (-not $AllowDirtyTree) {
-                    [Console]::Error.WriteLine('ERROR: Refusing to mutate a dirty Git target. Commit, stash, or copy local changes, then re-run; use -AllowDirtyTree only after doing so deliberately.')
-                    exit 4
-                }
-                Write-Output '  override: -AllowDirtyTree accepted for this dirty Git target.'
-            }
-        } elseif ($repositoryEvidence) {
-            Stop-UnverifiableGitPreflight
+$script:TargetStatus = $null
+if ($adoptMode -or $updateMode) {
+    try {
+        foreach ($name in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE')) {
+            $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -ne $value -and $value.Length -gt 0) { Stop-UnverifiableGitPreflight }
         }
+
+        try { $repositoryEvidence = Test-GitRepositoryEvidence -Path $tgt }
+        catch { Stop-UnverifiableGitPreflight }
+
+        $gitCommands = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($gitCommands.Count -eq 0) {
+            if ($repositoryEvidence) { Stop-UnverifiableGitPreflight }
+        } else {
+            $gitPath = [string]$gitCommands[0].Source
+            $probe = Invoke-GitText -GitPath $gitPath -Arguments @('-C', $tgt, 'rev-parse', '--is-inside-work-tree')
+            if ($probe.Started -and $probe.ExitCode -eq 0) {
+                if ($probe.Output -cne 'true') { Stop-UnverifiableGitPreflight }
+                $status = Get-TargetStatus -GitPath $gitPath
+                if ($null -eq $status) {
+                    Stop-GitPreflight -Line 'CANT-VERIFY: Git identified this target as a worktree, but its status could not be read. Commit, stash, or copy local changes, then repair Git and re-run the installer.'
+                }
+                # An untracked file below the target's .claude/framework-update-backup/ is an earlier update's own copy, not the
+                # team's change; refusing for it would steer the team to commit it. The same records are counted in the keep-out line.
+                $script:TargetStatus = $status
+                $dirt = @($status.Records | Where-Object { -not ($updateMode -and $null -ne (ConvertFrom-BackupRecord -Record $_ -Prefix $status.Prefix)) })
+                if ($dirt.Count -gt 0) {
+                    if (-not $AllowDirtyTree) {
+                        $refusal = @('ERROR: Refusing to mutate a dirty Git target. Commit, stash, or copy local changes, then re-run; use -AllowDirtyTree only after doing so deliberately.')
+                        # Protect-BackupResidue writes the backup folder's keep-out list, which a dry run never does.
+                        $residue = if ($updateMode -and -not $WhatIf -and -not $Reinstall) { Get-BackupResidue -Status $status } else { @() }
+                        if ($residue.Count -gt 0) { $refusal += (Protect-BackupResidue -GitPath $gitPath -Count $residue.Count) }
+                        Stop-GitPreflight -Line $refusal
+                    }
+                    Write-Output '  override: -AllowDirtyTree accepted for this dirty Git target.'
+                }
+            } elseif ($repositoryEvidence) {
+                Stop-UnverifiableGitPreflight
+            }
+        }
+    } catch {
+        # Only a dry run's own unwind is swallowed; its refusal is printed with the plan, below.
+        if ($_.Exception.Message -cne 'ATL-DRY-RUN-REFUSED') { throw }
     }
 }
 
 Write-Output "Installing AI Tech Lead Framework"
 Write-Output "  from: $src"
 Write-Output "  into: $tgt"
-if ($updateMode)    { Write-Output "  mode: update (existing install detected via .claude/framework-version.json)" }
+if ($Reinstall)     { Write-Output "  mode: reinstall (existing install detected via .claude/framework-version.json; the old framework files Git tracks are deleted, then this release is installed fresh)" }
+elseif ($updateMode) { Write-Output "  mode: update (existing install detected via .claude/framework-version.json)" }
 elseif ($adoptMode) { Write-Output "  mode: brownfield (pre-existing AI tooling, or files this install would overwrite: $($detected -join ', '))" }
 else                { Write-Output "  mode: greenfield" }
 if ($updateMode -and $versionComparison -gt 0 -and $AllowDowngrade) {
@@ -1098,12 +1801,21 @@ elseif ($sourceFreshness.State -eq 'outdated') { Write-Output "  override: -Allo
 else { Write-Output "  NOTE: could not check that this framework copy is up to date: $($sourceFreshness.Detail). Confirm it is the newest release before you rely on this install." }
 foreach ($message in $reconciliationMessages) { Write-Output "  $message" }
 
-if ($updateMode) {
+if ($Reinstall) {
+    Write-Output "  REINSTALL: deletes every file Git tracks under .claude/ (except .claude/ai-audit.log and .claude/adoption-pending.json), .github/instructions/, .github/chatmodes/, .github/skills/, .agents/skills/ and tests/hooks/, and every other file this release or its retirement ledger names, then copies this release. Commit $reinstallCommit holds all of it; no backup is written."
+} elseif ($updateMode) {
     Write-Output "  UPDATE PREFLIGHT: This update replaces framework-owned files, including .claude/settings.json."
     Write-Output "  Ensure any local edits to those files were committed, stashed, or copied first."
     Write-Output "  Review the resulting diff before committing."
 }
 
+# An archived ignore, attribute or repository file would still be live where it lands, so Git would read it there: a team's
+# '!' rule re-included the kept-out archive beside it. Such a name gains a leading '_', as an update's saved copies do, and so
+# does one already in that form, which keeps two names from ever archiving to one.
+function ConvertTo-ArchiveRelative {
+    param([string]$Relative)
+    return (@($Relative.Split('/') | ForEach-Object { if ($_ -match '^_*\.(gitignore|gitattributes|git)$') { "_$_" } else { $_ } }) -join '/')
+}
 $archived = @()
 $archivePlan = New-Object System.Collections.Generic.List[object]
 if ($adoptMode) {
@@ -1123,7 +1835,7 @@ if ($adoptMode) {
     }
     $archivePaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($f in $incomingPaths) {
-        if ($f -in $copyIfAbsent -or $f -in @($legalLicense, $legalNotice)) { continue }
+        if ($f -in $copyIfAbsent -or $teamSkillPaths.Contains($f)) { continue }
         $orig = Join-Path $tgt $f
         $sourceReparse = Get-ReparsePointAncestor -Path $orig
         if ($sourceReparse) {
@@ -1135,7 +1847,7 @@ if ($adoptMode) {
             [Console]::Error.WriteLine("ERROR: Refusing brownfield collision '$f': the target path is not a file and cannot be archived safely.")
             exit 3
         }
-        $rel = 'docs/pre-adoption/' + $f
+        $rel = 'docs/pre-adoption/' + (ConvertTo-ArchiveRelative -Relative $f)
         $dest = Join-Path $tgt $rel
         $destinationReparse = Get-ReparsePointAncestor -Path $dest
         if ($destinationReparse) {
@@ -1171,7 +1883,7 @@ $skillBackupPlan = New-Object System.Collections.Generic.List[object]
 $disabledCarryPlan = New-Object System.Collections.Generic.List[object]
 $disabledIncomingPlan = New-Object System.Collections.Generic.List[object]
 $skillDeletePlan = New-Object System.Collections.Generic.List[string]
-foreach ($entry in $archivePlan) { [void]$archiveSources.Add($entry.Relative.Substring('docs/pre-adoption/'.Length)) }
+foreach ($entry in $archivePlan) { [void]$archiveSources.Add($entry.OriginalRelative) }
 
 function Add-PlannedWrite {
     param([string]$Relative, [switch]$ForceCreate)
@@ -1199,15 +1911,17 @@ $activeSkillsRoot = Join-Path $tgt '.claude/skills'
 if ($updateMode) {
     $learnings = Join-Path $tgt 'LEARNINGS.md'
     if (Test-Path -LiteralPath $learnings -PathType Leaf) {
-        foreach ($m in [regex]::Matches((Get-Content -Raw -LiteralPath $learnings), '(?m)^## Disabled framework skill:\s*([a-z0-9-]+)\s*$')) { [void]$disabledSkillNames.Add($m.Groups[1].Value) }
+        # A 0-byte file yields no output with -Raw, and a [string] cast of that still reaches Matches as $null; an empty file disables no skill.
+        foreach ($m in [regex]::Matches((@(Get-Content -Raw -LiteralPath $learnings) -join ''), '(?m)^## Disabled framework skill:\s*([a-z0-9-]+)\s*$')) { [void]$disabledSkillNames.Add($m.Groups[1].Value) }
     }
     if (Test-Path -LiteralPath $activeSkillsRoot -PathType Container) {
         foreach ($item in Get-ChildItem -LiteralPath $activeSkillsRoot -Recurse -Force) {
-            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            if (Test-IsLinkEntry $item) {
                 [Console]::Error.WriteLine("ERROR: Refusing update skill reconciliation: '$($item.FullName)' is a reparse/symlink."); exit 3
             }
         }
-        foreach ($skillDir in Get-ChildItem -LiteralPath $activeSkillsRoot -Directory) {
+        # Under -Reinstall the sweep removes every tracked skill file, so no discovered-skill or exemplar state is read.
+        foreach ($skillDir in $(if ($Reinstall) { @() } else { Get-ChildItem -LiteralPath $activeSkillsRoot -Directory })) {
             $skillFile = Join-Path $skillDir.FullName 'SKILL.md'
             if (-not (Test-Path -LiteralPath $skillFile -PathType Leaf)) { continue }
             $oldText = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($skillFile))
@@ -1217,7 +1931,8 @@ if ($updateMode) {
             # line changes its bytes despite the framework having no ownership of that path.
             if (-not $incomingFrameworkSkillNames.Contains($skillDir.Name)) { continue }
             $exemplar = [regex]::Match($oldText, '(?m)^For a concrete current instance in this repo, see .+$')
-            if ($exemplar.Success) { $skillExemplars[$skillDir.Name] = $exemplar.Value }
+            # '.+$' under (?m) keeps a CRLF file's CR; the rewritten file is LF throughout.
+            if ($exemplar.Success) { $skillExemplars[$skillDir.Name] = $exemplar.Value.TrimEnd("`r") }
         }
     }
 }
@@ -1228,27 +1943,44 @@ if ($updateMode) {
 # backup that later runs mistake for the whole one.
 $backupSkillsRoot = Join-Path $tgt '.claude/framework-update-backup/skills'
 $backupIncompleteRelative = '.claude/framework-update-backup/skills-backup-incomplete'
-if ($updateMode -and (Test-Path -LiteralPath $activeSkillsRoot -PathType Container) -and
+# Each copy's path is mapped by ConvertTo-SavedRelative, so no copy loads as a live skill or is a live repository, and
+# moved beside a path Git tracks (Get-UntrackedSaveRelative).
+if ($updateMode -and -not $Reinstall -and (Test-Path -LiteralPath $activeSkillsRoot -PathType Container) -and
     (-not (Test-Path -LiteralPath $backupSkillsRoot) -or (Test-Path -LiteralPath (Join-Path $tgt $backupIncompleteRelative) -PathType Leaf))) {
     [void](Assert-SafeTargetMutation -Relative $backupIncompleteRelative)
     foreach ($file in Get-ChildItem -LiteralPath $activeSkillsRoot -Recurse -File -Force) {
         $underSkills = $file.FullName.Substring($activeSkillsRoot.Length).TrimStart('\', '/') -replace '\\', '/'
         # A retired skill file is known framework content that the retirement loop deletes first.
         if ($deletePlan -contains ".claude/skills/$underSkills") { continue }
-        $relative = ".claude/framework-update-backup/skills/$underSkills"
+        $relative = Get-UntrackedSaveRelative -Relative ('.claude/framework-update-backup/skills/' + (ConvertTo-SavedRelative -Relative $underSkills)) -Source $file.FullName
         [void](Add-PlannedWrite -Relative $relative -ForceCreate)
-        $skillBackupPlan.Add([pscustomobject]@{ Source = $file.FullName; Relative = $relative })
+        $skillBackupPlan.Add([pscustomobject]@{ Source = $file.FullName; Relative = $relative; SourceRelative = ".claude/skills/$underSkills" })
     }
 }
 
+foreach ($entry in $updateBackups) { [void](Add-PlannedWrite -Relative $entry.Relative -ForceCreate) }
+
 # Preserve every existing leaf of a disabled skill in its inactive location, then overlay the
-# incoming framework version. Active copies are removed as explicit tree operations.
-foreach ($name in $disabledSkillNames) {
+# incoming framework version. Active copies are removed as explicit tree operations. A file Git keeps
+# out of commits is never carried: .claude/disabled-skills/ is committable, so it is saved below the
+# backup folder instead, as is anything the carry or the overlay would lose.
+$disabledActiveFiles = New-Object System.Collections.Generic.List[object]
+foreach ($name in $(if ($Reinstall) { @() } else { $disabledSkillNames })) {
     $activeRoot = Join-Path $activeSkillsRoot $name
     if (Test-Path -LiteralPath $activeRoot -PathType Container) {
+        $keptOut = Get-GitKeptOutFiles -Folder ".claude/skills/$name"
+        if ($null -eq $keptOut) {
+            [Console]::Error.WriteLine("CANT-VERIFY: Git could not say which files in .claude/skills/$name/ it keeps out of commits, so this update cannot move that disabled skill to .claude/disabled-skills/$name/, where a file you had gitignored would become committable. Repair Git, then re-run the update. Nothing was changed.")
+            exit 4
+        }
         foreach ($file in Get-ChildItem -LiteralPath $activeRoot -Recurse -File -Force) {
             $underSkill = $file.FullName.Substring($activeRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+            # A retired skill file is known framework content that the retirement loop deletes first.
+            if ($deletePlan -contains ".claude/skills/$name/$underSkill") { continue }
             $relative = ".claude/disabled-skills/$name/$underSkill"
+            $hidden = $keptOut.Contains(".claude/skills/$name/$underSkill")
+            $disabledActiveFiles.Add([pscustomobject]@{ Name = $name; Source = $file.FullName; SourceRelative = ".claude/skills/$name/$underSkill"; Relative = $relative; Hidden = $hidden })
+            if ($hidden) { continue }
             [void](Add-PlannedWrite -Relative $relative)
             $disabledCarryPlan.Add([pscustomobject]@{ Source = $file.FullName; Relative = $relative })
         }
@@ -1269,13 +2001,187 @@ foreach ($relative in $incomingPaths) {
     $exists = $null -ne (Get-Item -Force -LiteralPath $destination -ErrorAction SilentlyContinue)
     $preserveDiscovered = $claudeSkill.Success -and $discoveredSkillNames.Contains($claudeSkill.Groups[1].Value)
     $preserve = $exists -and ($relative -in $copyIfAbsent -or
-        ($updateMode -and $relative -in $protected -and $relative -ne $legalLicense) -or
-        ($relative -eq $legalLicense -and -not $copyLegalLicense) -or $preserveDiscovered)
+        ($updateMode -and $relative -in $protected) -or $preserveDiscovered -or
+        $teamSkillPaths.Contains($relative))
     if ($preserve) { [void]$preservePlan.Add($relative); continue }
+    if ($teamSkillPaths.Contains($relative)) { continue }
     [void](Add-PlannedWrite -Relative $relative -ForceCreate:$archiveSources.Contains($relative))
     $ordinaryApplyPaths.Add($relative)
 }
 foreach ($relative in $retirementPreserve) { [void]$preservePlan.Add($relative) }
+
+# The same save, as for the wrappers above, for every other file this update replaces that the previous
+# framework-ownership.json does not list: a team's own file at a path a release ships for the first time, as
+# 0.95.0's .claude/commands/security-gate.md was, is otherwise lost. With no usable previous manifest no path can be
+# called new, so every file that differs from this release is saved, summed up in one line instead of one each.
+# Settings and the skills this run backs up already have their own save. Below files/ each path is mapped by
+# ConvertTo-SavedRelative, so no saved copy is live.
+$saveMessages = New-Object System.Collections.Generic.List[string]
+$savesRelative = '.claude/framework-update-backup/files'
+if ($updateMode -and -not $Reinstall) {
+    $savedElsewhere = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    [void]$savedElsewhere.Add('.claude/settings.json')
+    foreach ($entry in $skillBackupPlan) { [void]$savedElsewhere.Add($entry.SourceRelative) }
+    $additiveSaves = 0; $additiveAlready = 0
+    foreach ($relative in $ordinaryApplyPaths) {
+        if ($savedElsewhere.Contains($relative) -or $relative -match '^\.agents/skills/[a-z0-9-]+/SKILL\.md$' -or
+            ($null -ne $priorManifest -and $priorManifest.ByPath.ContainsKey($relative))) { continue }
+        # Add-PlannedWrite above has already refused a link on this path and a folder at it.
+        $destination = Get-ContainedTargetPath -Relative $relative
+        if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { continue }
+        try { $existingBytes = [IO.File]::ReadAllBytes($destination) }
+        catch {
+            [Console]::Error.WriteLine("CANT-VERIFY: '$relative' could not be read to decide whether this update must save it before replacing it. Make it readable or move it aside, then re-run. Nothing was changed.")
+            exit 4
+        }
+        if ((Get-LfSha256 -Bytes $existingBytes) -ceq (Get-LfSha256 -Bytes ([IO.File]::ReadAllBytes((Join-Path $src $relative))))) { continue }
+        $preferred = "$savesRelative/" + (ConvertTo-SavedRelative -Relative $relative)
+        $backup = Find-UpdateBackup -Preferred $preferred -Bytes $existingBytes
+        if ($backup.State -eq 'taken') {
+            [Console]::Error.WriteLine("ERROR: Refusing update: '$relative' must be saved before the framework's file replaces it, and both $preferred and $($backup.Relative) already hold other content. Move them out of $savesRelative/, then re-run the update. Nothing was changed.")
+            exit 3
+        }
+        if ($null -eq $priorManifest) {
+            if ($backup.State -eq 'saved') { $additiveAlready++ } else { $additiveSaves++ }
+        } elseif ($backup.State -eq 'saved') {
+            $saveMessages.Add("NOTICE: '$relative' is already saved at $($backup.Relative), so the update installs the framework's file there. Keep what you need from the saved copy under another path.")
+        } else {
+            $saveMessages.Add("NOTICE: '$relative' is not a file the framework wrote (the previous framework-ownership.json does not list it), so the update saves it to $($backup.Relative), then installs the framework's file there. Keep what you need from the saved copy under another path.")
+        }
+        if ($backup.State -eq 'saved') { continue }
+        [void](Add-PlannedWrite -Relative $backup.Relative -ForceCreate)
+        $updateBackups.Add([pscustomobject]@{ Source = $destination; Relative = $backup.Relative; SourceRelative = $relative })
+    }
+    # The same save for a disabled skill: its active folder is carried to .claude/disabled-skills/<name>/ and deleted,
+    # and the release's copy then goes over what was carried. No manifest lists a .claude/disabled-skills/ path, and an
+    # update never writes a disabled skill's active folder, so a manifest says nothing about who wrote either. Saved first:
+    # a file at a .claude/disabled-skills/ path that the carry or the release's copy would change, an active file the
+    # release's copy would replace, and an active file Git keeps out of commits, which is never carried.
+    # Each .claude/disabled-skills/ path this update writes, and the file whose bytes it will hold: the release's where both write it.
+    $disabledFinal = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $disabledCarryPlan) { $disabledFinal[$entry.Relative] = $entry.Source }
+    $releaseWrites = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $disabledIncomingPlan) { $disabledFinal[$entry.Relative] = Join-Path $src $entry.Source; [void]$releaseWrites.Add($entry.Relative) }
+    # The one-time skill backup, when this update takes it, has already copied every active file.
+    $skillBackupCopies = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $skillBackupPlan) { $skillBackupCopies[$entry.SourceRelative] = $entry.Relative }
+    $disabledSaves = New-Object System.Collections.Generic.List[object]
+    foreach ($relative in @($disabledFinal.Keys | Sort-Object)) {
+        $destination = Get-ContainedTargetPath -Relative $relative
+        if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { continue }
+        $disabledSaves.Add([pscustomobject]@{ Kind = 'overwritten'; Path = $destination; Relative = $relative; Final = $disabledFinal[$relative]; Name = $null })
+    }
+    foreach ($entry in @($disabledActiveFiles | Sort-Object -Property SourceRelative)) {
+        if (-not $entry.Hidden -and -not $releaseWrites.Contains($entry.Relative)) { continue }
+        $disabledSaves.Add([pscustomobject]@{ Kind = $(if ($entry.Hidden) { 'hidden' } else { 'replaced' }); Path = $entry.Source; Relative = $entry.SourceRelative
+            Final = $(if ($entry.Hidden) { $null } else { $disabledFinal[$entry.Relative] }); Name = $entry.Name })
+    }
+    $hiddenSaved = New-Object System.Collections.Generic.List[object]
+    foreach ($save in $disabledSaves) {
+        if ($skillBackupCopies.ContainsKey($save.Relative)) {
+            if ($save.Kind -eq 'hidden') { $hiddenSaved.Add([pscustomobject]@{ Relative = $save.Relative; At = $skillBackupCopies[$save.Relative] }) }
+            continue
+        }
+        try { $existingBytes = [IO.File]::ReadAllBytes($save.Path) }
+        catch {
+            [Console]::Error.WriteLine("CANT-VERIFY: '$($save.Relative)' could not be read to decide whether this update must save it before writing over or removing it. Make it readable or move it aside, then re-run. Nothing was changed.")
+            exit 4
+        }
+        if ($save.Final -and (Get-LfSha256 -Bytes $existingBytes) -ceq (Get-LfSha256 -Bytes ([IO.File]::ReadAllBytes($save.Final)))) { continue }
+        $preferred = "$savesRelative/" + (ConvertTo-SavedRelative -Relative $save.Relative)
+        $backup = Find-UpdateBackup -Preferred $preferred -Bytes $existingBytes
+        if ($backup.State -eq 'taken') {
+            [Console]::Error.WriteLine("ERROR: Refusing update: '$($save.Relative)' must be saved before this update writes over or removes it, and both $preferred and $($backup.Relative) already hold other content. Move them out of $savesRelative/, then re-run the update. Nothing was changed.")
+            exit 3
+        }
+        $saving = if ($backup.State -eq 'saved') { "it is already saved at $($backup.Relative)" } else { "the update first saves it to $($backup.Relative)" }
+        if ($save.Kind -eq 'hidden') { $hiddenSaved.Add([pscustomobject]@{ Relative = $save.Relative; At = $backup.Relative }) }
+        elseif ($save.Kind -eq 'replaced') {
+            $saveMessages.Add("NOTICE: LEARNINGS.md disables the framework skill '$($save.Name)', so the update moves .claude/skills/$($save.Name)/ to .claude/disabled-skills/$($save.Name)/, where this release's copy replaces '$($save.Relative)', which differs from it: $saving. Keep what you need from the saved copy under another path.")
+        } else {
+            $saveMessages.Add("NOTICE: '$($save.Relative)' differs from the file this update writes there, so $saving. Keep what you need from the saved copy under another path.")
+        }
+        if ($backup.State -eq 'saved') { continue }
+        [void](Add-PlannedWrite -Relative $backup.Relative -ForceCreate)
+        $updateBackups.Add([pscustomobject]@{ Source = $save.Path; Relative = $backup.Relative; SourceRelative = $save.Relative })
+    }
+    if ($hiddenSaved.Count -gt 0) {
+        $one = $hiddenSaved.Count -eq 1
+        $named = for ($i = 0; $i -lt $hiddenSaved.Count; $i++) {
+            "$($hiddenSaved[$i].Relative)$(if ($i -eq 0) { ' is saved' }) at $($hiddenSaved[$i].At)"
+        }
+        $saveMessages.Add("NOTICE: Git keeps $(if ($one) { '1 file' } else { "$($hiddenSaved.Count) files" }) in the active copy of a disabled skill out of commits (ignored, or tracked with local changes Git is told not to see), so the update does not move $(if ($one) { 'it' } else { 'them' }) to .claude/disabled-skills/, where Git could commit $(if ($one) { 'it' } else { 'them' }): $($named -join ', '). $(if ($one) { 'That copy is' } else { 'Those copies are' }) below .claude/framework-update-backup/, which Git ignores, and the active copy is removed; keep what you need under a path Git ignores.")
+    }
+    $additiveTotal = $additiveSaves + $additiveAlready
+    if ($additiveTotal -gt 0) {
+        $differ = if ($additiveTotal -eq 1) { '1 file that differs' } else { "$additiveTotal files that differ" }
+        $already = if ($additiveAlready -gt 0) { " $additiveAlready of them $(if ($additiveAlready -eq 1) { 'was' } else { 'were' }) already saved there by an earlier run." } else { '' }
+        $saveMessages.Add("NOTICE: there is no usable previous framework-ownership.json, so the update cannot tell which files the framework wrote: it saves the $differ from this release under $savesRelative/, each at its own path (a name starting with '.' or '_' gains a leading '_', and a SHA-256 suffix where an older save holds that name), then replaces them.$already Keep what you need from the saved copies under other paths, then delete them.")
+    }
+}
+
+# A team's own lines in a framework-owned .gitignore, one ignoring a local file that holds a token say, were lost when an
+# update replaced it, and the file became committable. Carrying old lines forward cannot work: a line an earlier release
+# shipped looks like a team's, so a line a release drops would never go. So the release's file is written as shipped, and
+# after the last write each file below its folder that Git ignored before and would now show is kept ignored by one
+# anchored literal line below a marker, a section every update rewrites from Git's answer. When the old version had
+# pattern lines the release's lacks it is saved first; comments, blank lines, a byte-order mark, line endings and that
+# section do not count, so a reworded framework comment saves nothing. A brownfield install applies the same rule to a team's own
+# file there, which its archive under docs/pre-adoption/ holds: archived by copy, so the team's rules stay until that last write.
+$ignoreMarker = '# Kept ignored by framework updates: files Git ignored before an update replaced this file. Each update rewrites the lines below; put your own rules in the root .gitignore.'
+$ignoreRewrites = New-Object System.Collections.Generic.List[object]
+# A file's lines as UTF-8 text, without a byte-order mark or a line's final CR, as Git reads them.
+function Get-IgnoreFileLines {
+    param([byte[]]$Bytes)
+    $text = [Text.UTF8Encoding]::new($false).GetString($Bytes).TrimStart([char]0xFEFF)
+    return , @($text.Split([char]10) | ForEach-Object { if ($_.EndsWith([string][char]13)) { $_.Substring(0, $_.Length - 1) } else { $_ } })
+}
+if ($updateMode -or $adoptMode) {
+    foreach ($relative in @($ordinaryApplyPaths | Where-Object { $_ -match '(^|/)\.gitignore$' })) {
+        $destination = Get-ContainedTargetPath -Relative $relative
+        if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { continue }
+        try { $teamBytes = [IO.File]::ReadAllBytes($destination) }
+        catch {
+            [Console]::Error.WriteLine("CANT-VERIFY: '$relative' could not be read to keep the files it ignores ignored before this $runName replaces it. Make it readable or move it aside, then re-run. Nothing was changed.")
+            exit 4
+        }
+        $releaseLines = Get-IgnoreFileLines -Bytes ([IO.File]::ReadAllBytes((Join-Path $src $relative)))
+        $oldLines = Get-IgnoreFileLines -Bytes $teamBytes
+        # The release's file but for a byte-order mark and line endings: the same rules, nothing to keep.
+        if ([string]::Equals(($oldLines -join "`n"), ($releaseLines -join "`n"), [StringComparison]::Ordinal)) { continue }
+        $at = [Array]::IndexOf([string[]]$oldLines, $ignoreMarker)
+        $body = @(if ($at -lt 0) { $oldLines } elseif ($at -gt 0) { $oldLines[0..($at - 1)] })
+        $section = @(if ($at -ge 0 -and $at -lt $oldLines.Count - 1) { $oldLines[($at + 1)..($oldLines.Count - 1)] })
+        # Git reads a line empty once its trailing spaces are trimmed as blank, and one starting with '#' as a comment.
+        $dropped = @($body | Where-Object { $_.TrimEnd([char]32).Length -gt 0 -and -not $_.StartsWith('#', [StringComparison]::Ordinal) -and $releaseLines -cnotcontains $_ })
+        $savedAt = $null
+        if ($adoptMode -and $archiveSources.Contains($relative)) { $savedAt = @(@($archivePlan | Where-Object { $_.OriginalRelative -ceq $relative })[0].Relative) }
+        elseif ($updateMode -and -not $Reinstall -and $dropped.Count -gt 0) {
+            # The save above for files the previous manifest does not list may already have taken it.
+            $savedAt = @($updateBackups | Where-Object { $_.SourceRelative -ceq $relative } | ForEach-Object { $_.Relative } | Select-Object -First 1)
+            if ($savedAt.Count -eq 0) {
+                $preferred = "$savesRelative/" + (ConvertTo-SavedRelative -Relative $relative)
+                $backup = Find-UpdateBackup -Preferred $preferred -Bytes $teamBytes
+                if ($backup.State -eq 'taken') {
+                    [Console]::Error.WriteLine("ERROR: Refusing update: '$relative' must be saved before the framework's file replaces it, and both $preferred and $($backup.Relative) already hold other content. Move them out of $savesRelative/, then re-run the update. Nothing was changed.")
+                    exit 3
+                }
+                if ($backup.State -eq 'free') {
+                    [void](Add-PlannedWrite -Relative $backup.Relative -ForceCreate)
+                    $updateBackups.Add([pscustomobject]@{ Source = $destination; Relative = $backup.Relative; SourceRelative = $relative })
+                }
+                $savedAt = @($backup.Relative)
+            }
+        }
+        # The marker with nothing below it is what an update leaves when it stops between its last two writes: the rules
+        # Git reads now are the release's, so which files the version before it ignored cannot be asked.
+        if ($at -ge 0 -and @($section | Where-Object { $_.TrimEnd([char]32).Length -gt 0 }).Count -eq 0) {
+            $saveMessages.Add("CANT-VERIFY: '$relative' ends with the line '$ignoreMarker' and no line below it, as an update that stopped between its last two writes leaves it, so a file your version before that update ignored may now be committable, and this $runName cannot tell which. Compare git status with that version (in your Git history, or saved under $savesRelative/) before you commit.")
+        }
+        $folder = if ($relative.Contains('/')) { $relative.Substring(0, $relative.LastIndexOf('/')) } else { '.' }
+        $ignoreRewrites.Add([pscustomobject]@{ Relative = $relative; Folder = $folder; Dropped = $dropped; Section = $section; SavedAt = $(if ($savedAt) { $savedAt[0] } else { $null }); TeamBytes = $teamBytes })
+    }
+}
 
 # One-time instruction-layout move. The older layout kept the project instructions in
 # CLAUDE.md and a generated mirror in AGENTS.md; now AGENTS.md holds them and CLAUDE.md is a stub
@@ -1354,15 +2260,23 @@ if ($updateMode) {
             if ($agentsEntry -and -not $agentsEntry.PSIsContainer -and -not (Get-ReparsePointAncestor -Path $agentsTarget)) {
                 try { $agentsIsMirror = Test-RetiredMirrorText -Text ([IO.File]::ReadAllText($agentsTarget)) } catch { $agentsIsMirror = $false }
             }
-            if (-not $agentsEntry -or $agentsIsMirror) {
+            # -Reinstall writes no backup, so it moves only originals its commit holds unchanged.
+            $layoutUnheld = $Reinstall -and @(@('CLAUDE.md') + @(if ($agentsEntry) { 'AGENTS.md' }) | Where-Object { -not $reinstallTracked.Contains($_) -or $reinstallSkipped.Contains($_) }).Count -gt 0
+            if ($layoutUnheld) {
+                $layoutMessage = "LAYOUT: commit $reinstallCommit does not hold CLAUDE.md or AGENTS.md as they are on disk (Git ignores one, or is told not to see its changes), and -Reinstall writes no backup, so both were left as they are. Merge CLAUDE.md into AGENTS.md by hand and make CLAUDE.md the two-import stub (docs/upgrade-checklist.md)."
+            } elseif (-not $agentsEntry -or $agentsIsMirror) {
                 $layoutMove = [pscustomobject]@{
                     AgentsText = ConvertTo-AgentsInstructionText -Text $claudeText
                     HasBom = $claudeHasBom
-                    BackupAgents = [bool]$agentsEntry
+                    # Under -Reinstall the clean-tree commit holds both originals, so no copy is written.
+                    BackupAgents = ([bool]$agentsEntry -and -not $Reinstall)
+                    ClaudeBackup = $(if ($Reinstall) { $null } else { Get-UntrackedSaveRelative -Relative '.claude/framework-update-backup/instruction-files/CLAUDE.md' -Source $claudeTarget })
+                    AgentsBackup = $(if ($agentsEntry -and -not $Reinstall) { Get-UntrackedSaveRelative -Relative '.claude/framework-update-backup/instruction-files/AGENTS.md' -Source $agentsTarget } else { $null })
                 }
-                foreach ($relative in @('.claude/framework-update-backup/instruction-files/CLAUDE.md', 'CLAUDE.md', 'AGENTS.md')) { [void](Add-PlannedWrite -Relative $relative) }
-                if ($layoutMove.BackupAgents) { [void](Add-PlannedWrite -Relative '.claude/framework-update-backup/instruction-files/AGENTS.md') }
+                foreach ($relative in @(@($layoutMove.ClaudeBackup, 'CLAUDE.md', 'AGENTS.md') | Where-Object { $_ })) { [void](Add-PlannedWrite -Relative $relative) }
+                if ($layoutMove.BackupAgents) { [void](Add-PlannedWrite -Relative $layoutMove.AgentsBackup) }
                 $layoutMessage = 'LAYOUT: moving the project instructions from CLAUDE.md into AGENTS.md (replacing the generated mirror) and writing the CLAUDE.md import stub; both originals, including any hand edits to the mirror, go to .claude/framework-update-backup/instruction-files/. Review AGENTS.md before committing.'
+                if ($Reinstall) { $layoutMessage = "LAYOUT: moving the project instructions from CLAUDE.md into AGENTS.md (replacing the generated mirror) and writing the CLAUDE.md import stub; both originals are in commit $reinstallCommit. Review AGENTS.md before committing." }
             } else {
                 $layoutMessage = 'LAYOUT: AGENTS.md is not the retired generated mirror, so CLAUDE.md and AGENTS.md were left as they are. Merge CLAUDE.md into AGENTS.md by hand and make CLAUDE.md the two-import stub (docs/upgrade-checklist.md).'
             }
@@ -1372,7 +2286,7 @@ if ($updateMode) {
 
 $settingsBackupRelative = $null
 $settingsBackupKept = $false
-if ($updateMode -and (Test-Path -LiteralPath (Join-Path $tgt '.claude/settings.json') -PathType Leaf)) {
+if ($updateMode -and -not $Reinstall -and (Test-Path -LiteralPath (Join-Path $tgt '.claude/settings.json') -PathType Leaf)) {
     # Settings equal to one of this framework's own variants (line endings aside: a core.autocrlf checkout
     # rewrites them) were written by an earlier run of this update; saving them again would replace the
     # consumer's settings in the existing backup. Unreadable settings are backed up as before.
@@ -1412,30 +2326,100 @@ function Get-IgnoredShippedPaths {
     return , @($query.Output -split "`n" | Where-Object { $_ -cin $incomingPaths })
 }
 $ignoredShippedPaths = Get-IgnoredShippedPaths
-# A colliding original the consumer had gitignored is one developer's file and may hold a key. Its
-# archive stays out of Git through docs/pre-adoption/.gitignore, written before the first move.
+# A colliding original the consumer had gitignored, or a tracked one whose local changes Git is told not to see
+# (skip-worktree or assume-unchanged, which check-ignore never reports), is one developer's content and may hold a key.
+# Its archive stays out of Git through docs/pre-adoption/.gitignore, written before the first move.
 $keptOutEntries = @()
-if ($adoptMode -and $null -ne $ignoredShippedPaths) {
-    $keptOutEntries = @($archivePlan | Where-Object { $_.OriginalRelative -cin $ignoredShippedPaths })
+$archiveSkipped = $null
+if ($adoptMode) {
+    $archiveSkipped = Get-GitSkippedFiles
+    $keptOutEntries = @($archivePlan | Where-Object { ($null -ne $ignoredShippedPaths -and $_.OriginalRelative -cin $ignoredShippedPaths) -or
+        ($null -ne $archiveSkipped -and $archiveSkipped.Contains($_.OriginalRelative)) })
 }
 $archiveIgnoreRelative = 'docs/pre-adoption/.gitignore'
 if ($keptOutEntries.Count -gt 0) { [void](Add-PlannedWrite -Relative $archiveIgnoreRelative) }
+# Every copy an update saves goes below .claude/framework-update-backup/, and none needs committing: a tracked original
+# is in history already, and an ignored one must not leak. Deciding per copy what Git may see lost three times (a
+# copied '!' rule, the console's code page, an attribute filter), so the folder's .gitignore ends with '*' (Get-BackupKeepOut),
+# and Git is asked after the last copy whether anything there is still committable. A file Git already tracks there stays
+# tracked, so it is counted on every update. The copies an earlier update left where Git could commit them are the
+# status records the dirty-tree check passed over, which -WhatIf reads here instead.
+$backupRelative = '.claude/framework-update-backup'
+$backupIgnoreRelative = "$backupRelative/.gitignore"
+$backupResidue = @(); $backupTracked = 0; $backupKeepOut = $null; $savesIntoBackup = $false; $statusGitPath = $null
+# Git as the status reads below use it, an install's ignore-file rewrite included.
+$statusGit = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+if ($statusGit.Count -gt 0) { $statusGitPath = [string]$statusGit[0].Source }
+if ($updateMode -and -not $Reinstall) {
+    $statusRouted = @(@('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE') | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Process') }).Count -gt 0
+    if ($WhatIf -and $statusGitPath -and -not $statusRouted) { $script:TargetStatus = Get-TargetStatus -GitPath $statusGitPath }
+    if ($null -ne $script:TargetStatus) { $backupResidue = Get-BackupResidue -Status $script:TargetStatus }
+    # The list is the keep-out, not a copy.
+    $trackedSet = Get-BackupTracked
+    $backupTracked = @($trackedSet | Where-Object { $_ -ine $backupIgnoreRelative }).Count
+    $savesIntoBackup = ($updateBackups.Count + $skillBackupPlan.Count + $backupResidue.Count) -gt 0 -or $null -ne $layoutMove
+    if ($savesIntoBackup) {
+        $backupKeepOut = Get-BackupKeepOut
+        # Found here, before any change, so this refusal's "Nothing was changed" is true.
+        if ($backupKeepOut.State -eq 'unwritable') {
+            [Console]::Error.WriteLine("ERROR: Refusing update: $backupIgnoreRelative cannot be written ($($backupKeepOut.Reason)), and this update must end it with '*' before saving any copy below it. Make it writable (clear its read-only attribute, for one), then re-run the update. Nothing was changed.")
+            exit 3
+        }
+        if ($backupKeepOut.State -eq 'write') { [void](Add-PlannedWrite -Relative $backupIgnoreRelative) }
+    }
+}
 
 $adoptionMarkerRelative = $null
 if ($adoptMode) { $adoptionMarkerRelative = '.claude/adoption-pending.json'; [void](Add-PlannedWrite -Relative $adoptionMarkerRelative) }
-$modeName = if ($updateMode) { 'update' } elseif ($adoptMode) { 'brownfield' } else { 'greenfield' }
+# Windows PowerShell 5.1 can write a path of 260 characters or more, or create a folder of 248 or more, only where
+# Windows lets it use long paths (the LongPathsEnabled setting); PowerShell 7 always can. Without that, it reads such a
+# path as absent and cannot write it, so a run stopped partway at its first deep write, an update's saved copy (39 or
+# more characters longer than its original) say. Checked before the first change; Windows is asked only for such a path.
+$tooLongPaths = @(@($createPlan) + @($replacePlan) + @($archivePlan | ForEach-Object { $_.Relative }) | Where-Object { $_ } | ForEach-Object {
+    $full = Get-ContainedTargetPath -Relative $_
+    $parent = [IO.Path]::GetDirectoryName($full)
+    if ($full.Length -ge 260 -or ($parent.Length -ge 248 -and -not (Test-Path -LiteralPath $parent -PathType Container))) { $full }
+})
+if ($tooLongPaths.Count -gt 0 -and $PSVersionTable.PSEdition -eq 'Desktop') {
+    $longPathsOn = $false
+    try {
+        if (-not ('AtlInstall.LongPaths' -as [type])) { Add-Type -Namespace AtlInstall -Name LongPaths -MemberDefinition '[DllImport("ntdll.dll")] public static extern byte RtlAreLongPathsEnabled();' }
+        $longPathsOn = ('AtlInstall.LongPaths' -as [type])::RtlAreLongPathsEnabled() -ne 0
+    } catch { $longPathsOn = $false }
+    if (-not $longPathsOn) {
+        $longest = @($tooLongPaths | Sort-Object Length -Descending)[0]
+        $others = if ($tooLongPaths.Count -gt 1) { " and $($tooLongPaths.Count - 1) other path$(if ($tooLongPaths.Count -gt 2) { 's' }) that long" } else { '' }
+        [Console]::Error.WriteLine("ERROR: Refusing ${runName}: it must write '$longest' ($($longest.Length) characters)$others, and Windows PowerShell 5.1 cannot write a path of 260 characters or more, or create a folder of 248 or more, while Windows long-path support (the LongPathsEnabled setting) is off. Run the installer with PowerShell 7 (pwsh), turn that setting on, or move the repository to a shorter path, then re-run. Nothing was changed.")
+        exit 3
+    }
+}
+$modeName =if ($Reinstall) { 'reinstall' } elseif ($updateMode) { 'update' } elseif ($adoptMode) { 'brownfield' } else { 'greenfield' }
 if ($layoutMessage) { Write-Output "  $layoutMessage" }
+foreach ($message in $saveMessages) { Write-Output "  $message" }
 Write-Output "OPERATION-PLAN schema=1 mode=$modeName"
 foreach ($category in @(
     [pscustomobject]@{ Name = 'create'; Values = $createPlan },
     [pscustomobject]@{ Name = 'replace'; Values = $replacePlan },
     [pscustomobject]@{ Name = 'preserve'; Values = $preservePlan },
     [pscustomobject]@{ Name = 'archive'; Values = @($archivePlan | ForEach-Object { $_.Relative }) },
-    [pscustomobject]@{ Name = 'delete'; Values = @($deletePlan) + @($skillDeletePlan) }
+    [pscustomobject]@{ Name = 'delete'; Values = @($deletePlan) + @($skillDeletePlan) + @($reinstallSweep) }
 )) {
     foreach ($relative in @($category.Values | Sort-Object -Unique)) { Write-Output "PLAN $($category.Name) $relative" }
 }
-if ($WhatIf) { Write-Output 'Dry run complete; target was not modified.'; exit 0 }
+if ($WhatIf) {
+    # Exit 4, as the real run: a preview that exits 0 reads as a go-ahead to a script or an agent that sees only the exit code.
+    if ($script:DryRunRefusal.Count -gt 0) {
+        foreach ($text in $script:DryRunRefusal) { [Console]::Error.WriteLine("dry run: the real run would refuse: $text") }
+        [Console]::Error.WriteLine('Dry run stopped; target was not modified.')
+        exit 4
+    }
+    Write-Output 'Dry run complete; target was not modified.'; exit 0
+}
+# What Git ignores below each ignore file this update rewrites, asked before the first change; checked after the last.
+$ignoredBefore = @{}
+if ($null -ne $script:TargetStatus) {
+    foreach ($rewrite in $ignoreRewrites) { $ignoredBefore[$rewrite.Relative] = Get-UntrackedStatusPaths -GitPath $statusGitPath -Prefix $script:TargetStatus.Prefix -Folder $rewrite.Folder -Code '!!' }
+}
 
 # Freeze every brownfield candidate's raw pre-move identity and provenance BEFORE the first move.
 # A read failure here is an examination failure, not an empty inventory: stop before mutating.
@@ -1475,7 +2459,7 @@ function Write-AdoptionMarker {
             entries         = @($archiveEvidence | ForEach-Object { [pscustomobject]$_ })
             inventoryIdentity = $archiveInventoryIdentity
         }
-        nextStep          = '/adopt - a developer types it in a session, OR an agent runs it headless (read .claude/commands/adopt.md and follow its Headless mode, or use .github/prompts/adopt.prompt.md with a --headless directive). Headless prepares an adopt-ai-framework PR branch for human review; it does not auto-merge discovered content.'
+        nextStep          = '/adopt - a developer types it in a session, OR an agent runs it headless (read .claude/commands/adopt.md and follow its Headless mode with a --headless directive). Headless prepares an adopt-ai-framework PR branch for human review; it does not auto-merge discovered content.'
         _comment          = 'Written by the framework installer because pre-existing AI tooling was detected. Consolidate it with /adopt - NOT /bootstrap. /adopt keeps this marker through archive and merge work, verifies and copies it for recovery, deletes it only immediately before the Phase-7 bootstrap, and restores it if completion fails.'
     }
     $markerPath = Join-Path $tgt '.claude/adoption-pending.json'
@@ -1516,7 +2500,7 @@ if ($keptOutEntries.Count -gt 0) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $archiveIgnorePath) | Out-Null
         $archiveIgnoreText = if (Test-Path -LiteralPath $archiveIgnorePath -PathType Leaf) { [IO.File]::ReadAllText($archiveIgnorePath) } else { '' }
         $archiveIgnoreLines = @($archiveIgnoreText -split '\r?\n')
-        $archiveIgnoreNew = @($keptOutEntries | ForEach-Object { '/' + $_.OriginalRelative } | Where-Object { $_ -cnotin $archiveIgnoreLines })
+        $archiveIgnoreNew = @($keptOutEntries | ForEach-Object { '/' + $_.Relative.Substring('docs/pre-adoption/'.Length) } | Where-Object { $_ -cnotin $archiveIgnoreLines })
         if ($archiveIgnoreNew.Count -gt 0) {
             $separator = if ($archiveIgnoreText.Length -gt 0 -and -not $archiveIgnoreText.EndsWith("`n")) { "`n" } else { '' }
             [IO.File]::AppendAllText($archiveIgnorePath, $separator + ($archiveIgnoreNew -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
@@ -1526,10 +2510,13 @@ if ($keptOutEntries.Count -gt 0) {
         exit 3
     }
 }
+# An ignore file this install rewrites last is archived by copy, so the team's rules stay in place until that write.
+$archiveByCopy = @($ignoreRewrites | ForEach-Object { $_.Relative })
 foreach ($entry in $archivePlan) {
     try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $entry.Destination) | Out-Null
-        Move-Item -LiteralPath $entry.Original -Destination $entry.Destination
+        if ($archiveByCopy -ccontains $entry.OriginalRelative) { Copy-Item -LiteralPath $entry.Original -Destination $entry.Destination }
+        else { Move-Item -LiteralPath $entry.Original -Destination $entry.Destination }
     } catch {
         $archiveInventoryComplete = $false
         try { if ($adoptMode) { Write-AdoptionMarker -InventoryComplete $false } } catch { [Console]::Error.WriteLine("ERROR: Could not update the frozen archive inventory after move failure: $($_.Exception.Message)") }
@@ -1562,6 +2549,13 @@ foreach ($entry in $archivePlan) {
         exit 3
     }
 }
+# Asked of Git after the moves: a rule beside an archive, or one of the team's, could still re-include a kept-out archive.
+$keptOutLeaks = @()
+if ($keptOutEntries.Count -gt 0 -and $statusGitPath -and $null -ne $script:TargetStatus) {
+    $keptOutLeaks = @($keptOutEntries | Where-Object {
+        $probe = Invoke-GitText -GitPath $statusGitPath -Arguments @('-C', $tgt, 'check-ignore', '-q', '--no-index', '--', $_.Relative)
+        -not ($probe.Started -and $probe.ExitCode -eq 0) })
+}
 # Stop at the first failed delete, before any copy, and put back what this run already deleted: the
 # tree is then unchanged (a Git target stays clean) and the old ownership manifest, the deletion
 # authority, is still there, so a plain re-run finishes the job.
@@ -1588,6 +2582,38 @@ foreach ($relative in $deletePlan) {
     $retiredDeleted.Add([pscustomobject]@{ Relative = $relative; Path = $retiredPath; Bytes = $retiredBytes })
 }
 foreach ($done in $retiredDeleted) { Write-Output "  retired: $($done.Relative)" }
+# Every re-run a stop below prints needs each override this run was given, or it exits 4.
+$rerunOverrides = ''
+foreach ($override in @(@('-AllowDowngrade', $AllowDowngrade), @('-AllowOutdated', $AllowOutdated), @('-AllowStackChange', $AllowStackChange))) { if ($override[1]) { $rerunOverrides += " $($override[0])" } }
+# -Reinstall sweep: before the settings step and every copy. Nothing is put back on a failure; the commit holds every
+# deleted file, and the message says how to restore them.
+if ($Reinstall) {
+    $sweepParents = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($relative in $reinstallSweep) {
+        $sweepPath = Get-ContainedTargetPath -Relative $relative
+        try { Remove-Item -Force -LiteralPath $sweepPath -ErrorAction Stop }
+        catch {
+            [Console]::Error.WriteLine("ERROR: Could not delete '$relative': $($_.Exception.Message). Every file this reinstall deleted is in commit ${reinstallCommit}: restore them with  git -C `"$tgt`" checkout $reinstallCommit -- .  then re-run with -Reinstall$rerunOverrides.")
+            exit 3
+        }
+        Write-Output "  removed: $relative"
+        [void]$sweepParents.Add((Split-Path -Parent $sweepPath))
+    }
+    # Now-empty folders go, from each deleted file's parent upward, never the target itself, a link, or a folder with an entry.
+    $targetPrefix = $tgt.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    foreach ($parentDir in $sweepParents) {
+        $emptyDir = $parentDir
+        while ($emptyDir -and $emptyDir.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $emptyItem = Get-Item -Force -LiteralPath $emptyDir -ErrorAction SilentlyContinue
+            if ($null -eq $emptyItem -or -not $emptyItem.PSIsContainer -or (Test-IsLinkEntry $emptyItem)) { break }
+            $hasEntry = $false
+            try { foreach ($unused in [IO.Directory]::EnumerateFileSystemEntries($emptyDir)) { $hasEntry = $true; break } } catch { break }
+            if ($hasEntry) { break }
+            try { [IO.Directory]::Delete($emptyDir, $false) } catch { break }
+            $emptyDir = Split-Path -Parent $emptyDir
+        }
+    }
+}
 if ($settingsBackupRelative) {
     $settingsBackup = Get-ContainedTargetPath -Relative $settingsBackupRelative
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $settingsBackup) | Out-Null
@@ -1596,6 +2622,14 @@ if ($settingsBackupRelative) {
 } elseif ($settingsBackupKept) {
     Write-Output '  kept the earlier pre-update settings backup: .claude/.state/settings.json.pre-update (.claude/settings.json is already this framework''s own).'
 }
+# The folder's '*' is written before the first copy into it, the skill backup's included; a linked list never is.
+if ($savesIntoBackup -and $backupKeepOut.State -eq 'write') {
+    try { Write-BackupKeepOut -Bytes $backupKeepOut.Bytes } catch {
+        [Console]::Error.WriteLine("ERROR: Could not write $backupIgnoreRelative before saving any copy below it: $($_.Exception.Message)")
+        [Console]::Error.WriteLine('  No file this update saves first was saved or overwritten. Resolve the cause above, then re-run the installer; in a Git target add -AllowDirtyTree, since the changes Git now shows are this run''s own.')
+        exit 3
+    }
+}
 if ($skillBackupPlan.Count -gt 0) {
     $backupIncomplete = Get-ContainedTargetPath -Relative $backupIncompleteRelative
     $backupAt = $backupIncompleteRelative
@@ -1603,7 +2637,7 @@ if ($skillBackupPlan.Count -gt 0) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $backupIncomplete) | Out-Null
         [IO.File]::WriteAllText($backupIncomplete, "This skill backup is unfinished; the next framework update takes it again.`n")
         foreach ($entry in $skillBackupPlan) {
-            $backupAt = '.claude/skills/' + $entry.Relative.Substring('.claude/framework-update-backup/skills/'.Length)
+            $backupAt = $entry.SourceRelative
             $destination = Get-ContainedTargetPath -Relative $entry.Relative
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
             Copy-Item -Force -LiteralPath $entry.Source -Destination $destination -ErrorAction Stop
@@ -1616,28 +2650,100 @@ if ($skillBackupPlan.Count -gt 0) {
         exit 3
     }
 }
+foreach ($entry in $updateBackups) {
+    try {
+        $destination = Get-ContainedTargetPath -Relative $entry.Relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath $entry.Source -Destination $destination -ErrorAction Stop
+    } catch {
+        [Console]::Error.WriteLine("ERROR: Could not save '$($entry.Relative)' before replacing the file it copies: $($_.Exception.Message)")
+        [Console]::Error.WriteLine('  That file was not overwritten. Resolve the cause above, then re-run the installer; in a Git target add -AllowDirtyTree, since the changes Git now shows are this run''s own.')
+        exit 3
+    }
+}
+# A team's ignore file the update rewrites is written last, after every other write and deletion, so a step that fails
+# before it leaves the team's rules in place and the next run asks Git what they ignore.
+$ignoreLast = @($ignoreRewrites | ForEach-Object { $_.Relative })
+# An update copies the version stamp after every other file (below, before the ignore rewrites): written early, a copy
+# stopped by a held file would leave a stamp naming this release over the old scripts, and the re-run would be refused as a
+# dirty tree. An install keeps it at its manifest position: with no stamp a re-run reads the files already copied as
+# existing AI tooling, and archives the framework's own files as a brownfield install.
+$stampRelative = '.claude/framework-version.json'
+$stampLast = [bool]$updateMode
+$applyWritten = 0
+function Stop-IncompleteCopy {
+    param([string]$Relative, [string]$Reason, [int]$Written)
+    $quote = { param([string]$Text) "'" + $Text.Replace("'", "''") + "'" }
+    # A greenfield install ran no Git preflight, so its re-run line adds -AllowDirtyTree only when it was given: what Git shows may be the team's own.
+    $greenfield = -not $updateMode -and -not $adoptMode
+    $flags = $(if ($greenfield -and -not $AllowDirtyTree) { '' } else { ' -AllowDirtyTree' }) + $rerunOverrides
+    $rerun = "re-run  $followUpPowerShell $(& $quote $PSCommandPath)$flags $(& $quote $tgt)"
+    if ($greenfield) {
+        # With the stamp written the re-run is an update: its Done block is the update's, not /bootstrap's hand-off, and a Git tree holding the copies is dirty to it.
+        $rerun += '  (that run reports itself as an update, but the next step is still /bootstrap, and docs-sync-check fails until it has run). This installer did not check your Git tree before it ran, so the changes Git now shows are this run''s copies and may include changes of your own: review git status first'
+        if (-not $AllowDirtyTree) { $rerun += '. In a Git repository the update refuses uncommitted changes (exit 4); add -AllowDirtyTree only after that review' }
+    } else { $rerun += "  (the changes Git now shows are this run's own)" }
+    $stampNote = ''
+    if ($stampLast) { $stampNote = ' and the version stamp, which an update writes last, was not' }
+    # A brownfield re-run with no stamp reads the files copied so far as an existing setup and archives them. A greenfield one is a
+    # greenfield again: the manifest puts the stamp before every adoption signal (UpdateDelivery.Tests.ps1, D4), so a plain re-run is the remedy.
+    $stampWritten = $stampLast -or (Test-Path -LiteralPath (Get-ContainedTargetPath -Relative $stampRelative) -PathType Leaf)
+    $again = if ($stampWritten) { $rerun }
+        elseif ($greenfield) { "re-run the installer$(if ($rerunOverrides) { " with$rerunOverrides" })" }
+        else { "delete the files this run copied into the target (a re-run would read them as an existing setup and archive them), then re-run the installer" }
+    if ($Reinstall) { $again = "restore the tree with  git -C $(& $quote $tgt) checkout $reinstallCommit -- .  , delete the files this run created that git status lists as untracked (leave .claude/framework-update-backup/, which an earlier update wrote), then re-run with -Reinstall$rerunOverrides" }
+    [Console]::Error.WriteLine("ERROR: Could not copy '$Relative': $($Reason.TrimEnd('.', ' ')). $Written of $($ordinaryApplyPaths.Count) framework files were written$stampNote. Resolve the cause (usually a program holding the file open), then $again.")
+    exit 3
+}
+# Every write from here to the version stamp stops through Stop-IncompleteCopy (exit 3 and the re-run line), not a raw error.
 foreach ($entry in $disabledCarryPlan) {
-    $destination = Get-ContainedTargetPath -Relative $entry.Relative
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-    Copy-Item -Force -LiteralPath $entry.Source -Destination $destination
+    try {
+        $destination = Get-ContainedTargetPath -Relative $entry.Relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -Force -LiteralPath $entry.Source -Destination $destination -ErrorAction Stop
+    } catch { Stop-IncompleteCopy -Relative $entry.Relative -Reason $_.Exception.Message -Written $applyWritten }
 }
 foreach ($relative in $ordinaryApplyPaths) {
-    $destination = Get-ContainedTargetPath -Relative $relative
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-    Copy-Item -Force -LiteralPath (Join-Path $src $relative) -Destination $destination
+    if ($ignoreLast -ccontains $relative -or ($stampLast -and $relative -ceq $stampRelative)) { continue }
+    try {
+        $destination = Get-ContainedTargetPath -Relative $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -Force -LiteralPath (Join-Path $src $relative) -Destination $destination -ErrorAction Stop
+    } catch { Stop-IncompleteCopy -Relative $relative -Reason $_.Exception.Message -Written $applyWritten }
+    $applyWritten++
+}
+# A kept team file is not the framework's, so the manifest leaves it out, written as build.ps1 writes
+# it: a later update then finds the path unowned and saves the file before any wrapper replaces it.
+if ($teamSkillPaths.Count -gt 0 -and $ordinaryApplyPaths.Contains('framework-ownership.json')) {
+    $ownedEntries = @($incoming.Entries | Where-Object { -not $teamSkillPaths.Contains([string]$_.path) })
+    $manifestLines = New-Object System.Collections.Generic.List[string]
+    $manifestLines.Add('{'); $manifestLines.Add('  "schema-version": 1,'); $manifestLines.Add('  "paths": [')
+    for ($i = 0; $i -lt $ownedEntries.Count; $i++) {
+        $comma = if ($i -lt $ownedEntries.Count - 1) { ',' } else { '' }
+        $pathJson = ([string]$ownedEntries[$i].path).Replace('\', '\\').Replace('"', '\"')
+        $manifestLines.Add(('    {{ "path": "{0}", "ownership": "{1}" }}{2}' -f $pathJson, $ownedEntries[$i].ownership, $comma))
+    }
+    $manifestLines.Add('  ]'); $manifestLines.Add('}')
+    try { [IO.File]::WriteAllText((Get-ContainedTargetPath -Relative 'framework-ownership.json'), (($manifestLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false)) }
+    catch { Stop-IncompleteCopy -Relative 'framework-ownership.json' -Reason $_.Exception.Message -Written $applyWritten }
 }
 foreach ($entry in $disabledIncomingPlan) {
-    $destination = Get-ContainedTargetPath -Relative $entry.Relative
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-    Copy-Item -Force -LiteralPath (Join-Path $src $entry.Source) -Destination $destination
+    try {
+        $destination = Get-ContainedTargetPath -Relative $entry.Relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -Force -LiteralPath (Join-Path $src $entry.Source) -Destination $destination -ErrorAction Stop
+    } catch { Stop-IncompleteCopy -Relative $entry.Relative -Reason $_.Exception.Message -Written $applyWritten }
 }
 foreach ($name in $skillExemplars.Keys) {
     $base = if ($disabledSkillNames.Contains($name)) { ".claude/disabled-skills/$name" } else { ".claude/skills/$name" }
     $newFile = Join-Path $tgt "$base/SKILL.md"
     if (Test-Path -LiteralPath $newFile -PathType Leaf) {
-        $newText = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($newFile))
-        $newText = [regex]::Replace($newText, '(?m)^For a concrete current instance in this repo, see .+\r?\n?', '')
-        Set-Content -LiteralPath $newFile -Value ($newText.TrimEnd() + "`n`n" + $skillExemplars[$name] + "`n") -Encoding UTF8
+        try {
+            $newText = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($newFile))
+            $newText = [regex]::Replace($newText, '(?m)^For a concrete current instance in this repo, see .+\r?\n?', '')
+            # No BOM and one closing LF on every host: Set-Content -Encoding UTF8 added a BOM on 5.1 and a CRLF after this LF on both.
+            [IO.File]::WriteAllText($newFile, ($newText.TrimEnd() + "`n`n" + $skillExemplars[$name] + "`n"), [Text.UTF8Encoding]::new($false))
+        } catch { Stop-IncompleteCopy -Relative "$base/SKILL.md" -Reason $_.Exception.Message -Written $applyWritten }
     }
 }
 # A disabled skill's files are already carried to .claude/disabled-skills, so a folder that cannot be
@@ -1658,18 +2764,68 @@ if ($layoutMove) {
     # Backups first, byte-for-byte; then AGENTS.md; the stub last, so an interrupted run leaves
     # CLAUDE.md un-migrated and a re-run finds AGENTS.md no longer a mirror and stops.
     $backupRoot = '.claude/framework-update-backup/instruction-files'
-    $backupDestination = Get-ContainedTargetPath -Relative "$backupRoot/CLAUDE.md"
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $backupDestination) | Out-Null
-    Copy-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative 'CLAUDE.md') -Destination $backupDestination
-    if ($layoutMove.BackupAgents) {
-        Copy-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative 'AGENTS.md') -Destination (Get-ContainedTargetPath -Relative "$backupRoot/AGENTS.md")
+    $layoutAt = $layoutMove.ClaudeBackup
+    try {
+        if ($layoutMove.ClaudeBackup) {
+            $backupDestination = Get-ContainedTargetPath -Relative $layoutMove.ClaudeBackup
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $backupDestination) | Out-Null
+            Copy-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative 'CLAUDE.md') -Destination $backupDestination -ErrorAction Stop
+        }
+        $layoutAt = $layoutMove.AgentsBackup
+        if ($layoutMove.BackupAgents) {
+            Copy-Item -Force -LiteralPath (Get-ContainedTargetPath -Relative 'AGENTS.md') -Destination (Get-ContainedTargetPath -Relative $layoutMove.AgentsBackup) -ErrorAction Stop
+        }
+        $layoutAt = 'AGENTS.md'
+        [IO.File]::WriteAllText((Get-ContainedTargetPath -Relative 'AGENTS.md'), $layoutMove.AgentsText, [Text.UTF8Encoding]::new($layoutMove.HasBom))
+        $layoutAt = 'CLAUDE.md'
+        Copy-Item -Force -LiteralPath (Join-Path $src 'CLAUDE.md') -Destination (Get-ContainedTargetPath -Relative 'CLAUDE.md') -ErrorAction Stop
+    } catch { Stop-IncompleteCopy -Relative $layoutAt -Reason $_.Exception.Message -Written $applyWritten }
+    if ($Reinstall) { Write-Output "  moved: CLAUDE.md -> AGENTS.md; CLAUDE.md is now the import stub (originals in commit $reinstallCommit)." }
+    else { Write-Output "  moved: CLAUDE.md -> AGENTS.md; CLAUDE.md is now the import stub (originals in $backupRoot/)." }
+}
+# Asked after the last copy: only Git can say none is committable. A target without Git has no commit to keep them from.
+if ($savesIntoBackup) {
+    # Every path this run wrote a copy to: Git must show none of them, whatever their status code.
+    $backupWritten = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $updateBackups) { [void]$backupWritten.Add([string]$entry.Relative) }
+    foreach ($entry in $skillBackupPlan) { [void]$backupWritten.Add([string]$entry.Relative) }
+    if ($layoutMove) { foreach ($relative in @($layoutMove.ClaudeBackup, $layoutMove.AgentsBackup)) { if ($relative) { [void]$backupWritten.Add($relative) } } }
+    $visible = 0
+    if ($null -ne $script:TargetStatus) { $visible = Get-BackupVisibleCount -GitPath $statusGitPath -Prefix $script:TargetStatus.Prefix -Written $backupWritten }
+    elseif ($backupKeepOut.State -eq 'blocked') { $visible = $null }
+    if ($backupKeepOut.State -ne 'blocked' -and $null -ne $visible -and $visible -eq 0) {
+        $left = if ($backupResidue.Count -gt 0) { " That covers the $(if ($backupResidue.Count -eq 1) { '1 file' } else { "$($backupResidue.Count) files" }) an earlier update left there where Git could commit $(if ($backupResidue.Count -eq 1) { 'it' } else { 'them' }), which may hold copies of files you had gitignored." } else { '' }
+        Write-Output "  kept out of Git: every copy this update saves goes under $backupRelative/, whose .gitignore ends with '*', so Git ignores the whole folder.$left Keep what you need under other paths, then delete the folder."
+    } else {
+        $why = if ($backupKeepOut.State -eq 'blocked') { "but its .gitignore $($backupKeepOut.Reason), which this update never writes through, so it could not end that list with '*'." } else { "whose .gitignore ends with '*', but" }
+        $seen = if ($null -eq $visible) { 'Git could not say what it would commit there.' } else { "Git can still commit $(if ($visible -eq 1) { '1 file' } else { "$visible files" }) there." }
+        Write-Output "  CANT-VERIFY: every copy this update saves goes under $backupRelative/, $why $seen Copies there may hold files you had gitignored: do not commit that folder. Keep what you need under other paths, then delete it."
     }
-    [IO.File]::WriteAllText((Get-ContainedTargetPath -Relative 'AGENTS.md'), $layoutMove.AgentsText, [Text.UTF8Encoding]::new($layoutMove.HasBom))
-    Copy-Item -Force -LiteralPath (Join-Path $src 'CLAUDE.md') -Destination (Get-ContainedTargetPath -Relative 'CLAUDE.md')
-    Write-Output "  moved: CLAUDE.md -> AGENTS.md; CLAUDE.md is now the import stub (originals in $backupRoot/)."
+    # A copy of a tracked file Git was told not to see the local changes of holds content no commit holds, and Git treats an
+    # ignored file as expendable: checking out a branch that tracks the copy's path overwrites it with exit 0. Each is named.
+    $flaggedSources = Get-GitSkippedFiles
+    if ($null -ne $flaggedSources -and $flaggedSources.Count -gt 0) {
+        $flaggedCopies = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($plan in @($updateBackups, $skillBackupPlan)) {
+            foreach ($entry in $plan) { if ($flaggedSources.Contains([string]$entry.SourceRelative)) { [void]$flaggedCopies.Add([string]$entry.Relative) } }
+        }
+        if ($layoutMove) {
+            if ($layoutMove.ClaudeBackup -and $flaggedSources.Contains('CLAUDE.md')) { [void]$flaggedCopies.Add([string]$layoutMove.ClaudeBackup) }
+            if ($layoutMove.BackupAgents -and $flaggedSources.Contains('AGENTS.md')) { [void]$flaggedCopies.Add([string]$layoutMove.AgentsBackup) }
+        }
+        if ($flaggedCopies.Count -gt 0) {
+            $copies = [string[]]@($flaggedCopies)
+            [Array]::Sort($copies, [StringComparer]::Ordinal)
+            $one = $copies.Count -eq 1
+            Write-Output "  NOTICE: $(if ($one) { '1 copy' } else { "$($copies.Count) copies" }) this update saved $(if ($one) { 'holds' } else { 'hold' }) local changes Git was told not to see (skip-worktree or assume-unchanged), which no commit holds: $($copies -join ', '). Git treats an ignored file as expendable, so checking out a branch that tracks the same path overwrites $(if ($one) { 'it' } else { 'them' }) without a warning: move $(if ($one) { 'it' } else { 'them' }) out of the repository before you switch branches."
+        }
+    }
+}
+if ($backupTracked -gt 0) {
+    Write-Output "  NOTICE: Git tracks $(if ($backupTracked -eq 1) { '1 file' } else { "$backupTracked files" }) under $backupRelative/, which may hold copies of files you had gitignored; '*' hides only what Git does not track yet. Review them, then untrack them with  git rm -r --cached $backupRelative  and commit that. A secret once committed there stays in your Git history: rotate it, or rewrite that history."
 }
 if ($updateMode) {
-    $untouchedContent = @($protected | Where-Object { ($_ -ne $legalLicense -or -not $copyLegalLicense) -and -not ($layoutMove -and $_ -in @('CLAUDE.md', 'AGENTS.md')) })
+    $untouchedContent = @($protected | Where-Object { -not ($layoutMove -and $_ -in @('CLAUDE.md', 'AGENTS.md')) })
     Write-Output "  consumer-owned content files left untouched ($($untouchedContent -join ', '))."
 }
 
@@ -1689,10 +2845,107 @@ if (-not $pwshAvailable) {
     $sj  = Join-Path $tgt '.claude/settings.json'
     $sjw = Join-Path $tgt '.claude/settings.windows.json'
     if ((Test-Path -LiteralPath $sjw) -and (Test-Path -LiteralPath $sj)) {
-        Copy-Item -Force -LiteralPath $sjw -Destination $sj
+        try { Copy-Item -Force -LiteralPath $sjw -Destination $sj -ErrorAction Stop }
+        catch { Stop-IncompleteCopy -Relative '.claude/settings.json' -Reason $_.Exception.Message -Written $applyWritten }
         Write-Output "  pwsh not found - activated Windows PowerShell 5.1 hooks (settings.windows.json -> settings.json)."
     }
 }
+# An update's version stamp: the last of the framework's files, so it names this release only once every file above is in place.
+if ($stampLast -and $ordinaryApplyPaths.Contains($stampRelative)) {
+    try { Copy-Item -Force -LiteralPath (Join-Path $src $stampRelative) -Destination (Get-ContainedTargetPath -Relative $stampRelative) -ErrorAction Stop }
+    catch { Stop-IncompleteCopy -Relative $stampRelative -Reason $_.Exception.Message -Written $applyWritten }
+}
+# The last write: each ignore file this update or install rewrites. Each file Git ignored below its folder before it and
+# would now show stays ignored by one anchored literal line below the marker, after the release's bytes: a '/', its path
+# from that folder, and a '\' before each character Git would read as a pattern, escape or comment, or trim. Git can only
+# be asked with the release's rules in place, so they go first with the marker and no line below it, which a re-run
+# reports if this one stops there; only that Git read comes before the lines, and if Git cannot answer, the team's version
+# is put back. A name holding a line break cannot be a line. Git is asked again after the lines, and a file it still shows
+# gets a CANT-VERIFY line.
+function Write-IgnoreFile {
+    param([Parameter(Mandatory = $true)][string]$Relative, [Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes)
+    # Copied from a temporary file as every other file is copied, so a Hidden or read-only one is replaced the same way.
+    $staged = $null
+    try {
+        $staged = [IO.Path]::GetTempFileName()
+        [IO.File]::WriteAllBytes($staged, $Bytes)
+        Copy-Item -Force -LiteralPath $staged -Destination (Get-ContainedTargetPath -Relative $Relative) -ErrorAction Stop
+        return $true
+    } catch { return $false }
+    finally { if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue } }
+}
+foreach ($rewrite in $ignoreRewrites) {
+    $where = if ($rewrite.Folder -eq '.') { 'in this repository' } else { "below $($rewrite.Folder)/" }
+    $release = [IO.File]::ReadAllBytes((Join-Path $src $rewrite.Relative))
+    $separator = if ($release.Length -gt 0 -and $release[-1] -ne 0x0A) { "`n" } else { '' }
+    # A brownfield install cannot be re-run over its own archive, so its remedy is that write by hand.
+    $finish = if ($updateMode) { 're-run the update with -AllowDirtyTree' } else { "copy the framework's file ($(Join-Path $src $rewrite.Relative)) over it by hand, then give each file git status shows $where that you had kept out of Git a line in the root .gitignore before you commit" }
+    $again = if ($updateMode) { 'Re-run the update with -AllowDirtyTree once Git answers.' } else { "Once Git answers, $finish." }
+    $yours = if ($rewrite.SavedAt) { "your version is saved at $($rewrite.SavedAt) and in your Git history" } else { 'your version is in your Git history' }
+    $anchors = @(); $warning = $null
+    # Not asked without Git, where there is no commit to keep a file out of.
+    $asked = $ignoredBefore.ContainsKey($rewrite.Relative)
+    $hidden = $null; if ($asked) { $hidden = $ignoredBefore[$rewrite.Relative] }
+    if (-not $asked -or $null -eq $hidden -or $hidden.Count -eq 0) {
+        if ($asked -and $null -eq $hidden) {
+            $warning = "CANT-VERIFY: Git could not list the files it ignored $where before this $runName replaced $($rewrite.Relative), so the $runName cannot keep them ignored. Run git status before you commit: a file you kept out of Git there, one holding a token say, may now be committable."
+        }
+        if (-not (Write-IgnoreFile -Relative $rewrite.Relative -Bytes $release)) {
+            [Console]::Error.WriteLine("ERROR: Could not write the framework's $($rewrite.Relative), the $runName's last step; every other step is done and $yours. Resolve the cause (usually a program holding the file open), then $finish.")
+            exit 3
+        }
+    } else {
+        if (-not (Write-IgnoreFile -Relative $rewrite.Relative -Bytes ([byte[]]($release + [Text.UTF8Encoding]::new($false).GetBytes($separator + $ignoreMarker + "`n"))))) {
+            [Console]::Error.WriteLine("ERROR: Could not write the framework's $($rewrite.Relative), the $runName's last step; every other step is done and $yours. Resolve the cause (usually a program holding the file open), then $finish.")
+            exit 3
+        }
+        $shown = Get-UntrackedStatusPaths -GitPath $statusGitPath -Prefix $script:TargetStatus.Prefix -Folder $rewrite.Folder -Code '??'
+        if ($null -eq $shown) {
+            $back = Write-IgnoreFile -Relative $rewrite.Relative -Bytes $rewrite.TeamBytes
+            [Console]::Error.WriteLine("CANT-VERIFY: Git could not say which of the files it ignored $where before this $runName the framework's $($rewrite.Relative) would show, so $(if ($back) { "the $runName put your version back" } else { "the $runName could not put your version back ($yours)" }); every other step is done. $again")
+            exit 4
+        }
+        $exposed = [string[]]@($shown | Where-Object { $hidden.Contains($_) })
+        [Array]::Sort($exposed, [StringComparer]::Ordinal)
+        $from = if ($rewrite.Folder -eq '.') { 0 } else { $rewrite.Folder.Length + 1 }
+        $anchorLines = @($exposed | Where-Object { $_ -notmatch '[\r\n]' } | ForEach-Object { [pscustomobject]@{ Path = $_; Line = '/' + [regex]::Replace($_.Substring($from), '[\[\]*?\\!# ]', '\$0') } })
+        $final = $release
+        if ($anchorLines.Count -gt 0) { $final = [byte[]]($release + [Text.UTF8Encoding]::new($false).GetBytes($separator + $ignoreMarker + "`n" + (@($anchorLines | ForEach-Object { $_.Line }) -join "`n") + "`n")) }
+        if (-not (Write-IgnoreFile -Relative $rewrite.Relative -Bytes $final)) {
+            $back = Write-IgnoreFile -Relative $rewrite.Relative -Bytes $rewrite.TeamBytes
+            [Console]::Error.WriteLine("CANT-VERIFY: Could not write the lines that keep $($exposed.Count) file(s) $where ignored to $($rewrite.Relative), so $(if ($back) { "the $runName put your version back" } else { "Git can now commit them ($yours)" }); every other step is done. Resolve the cause, then $finish.")
+            exit 4
+        }
+        if ($exposed.Count -gt 0) {
+            $shown = Get-UntrackedStatusPaths -GitPath $statusGitPath -Prefix $script:TargetStatus.Prefix -Folder $rewrite.Folder -Code '??'
+            $exposed = $null; if ($null -ne $shown) { $exposed = [string[]]@($shown | Where-Object { $hidden.Contains($_) }) }
+            # Only a line Git confirms keeps its file ignored is reported as keeping it.
+            $anchors = @($anchorLines | Where-Object { $null -ne $exposed -and $exposed -cnotcontains $_.Path } | ForEach-Object { $_.Line })
+            $files = if ($hidden.Count -eq 1) { '1 file' } else { "$($hidden.Count) files" }
+            if ($null -eq $exposed) {
+                $warning = "CANT-VERIFY: Git could not say whether the $files it ignored $where before this $runName replaced $($rewrite.Relative) are still ignored. Run git status before you commit: one of them, one holding a token say, may now be committable."
+            } elseif ($exposed.Count -gt 0) {
+                $one = $exposed.Count -eq 1
+                $warning = "CANT-VERIFY: Git ignored $(if ($one) { '1 file' } else { "$($exposed.Count) files" }) $where before this $runName replaced $($rewrite.Relative), and can now commit $(if ($one) { 'it' } else { 'them' }): $($exposed -join ', '). Add an ignore line for $(if ($one) { 'it' } else { 'each' }) to the root .gitignore before you commit, or commit only your own changes."
+            }
+        }
+    }
+    # Said once: a file an earlier update already kept, with its line in the old section, is not reported again.
+    $added = @($anchors | Where-Object { $rewrite.Section -cnotcontains $_ })
+    $parts = @()
+    if ($rewrite.Dropped.Count -gt 0) {
+        $parts += "Your version had lines this release's version lacks ($(@($rewrite.Dropped | ForEach-Object { "'$_'" }) -join ', ')), which no longer apply there; $(if ($rewrite.SavedAt) { "it is saved at $($rewrite.SavedAt)" } else { 'it was not saved' })."
+    }
+    if ($added.Count -gt 0) {
+        $many = $anchors.Count -gt 1
+        $parts += "Git ignored $(if ($many) { "$($anchors.Count) files" } else { '1 file' }) $where before this $runName that the release's version does not ignore, so the $runName keeps $(if ($many) { 'them' } else { 'it' }) ignored with one line$(if ($many) { ' each' }) below the line '$ignoreMarker': $($anchors -join ', '). Such a line names one file: a folder or wildcard rule of yours no longer covers a file created later."
+    }
+    if ($parts.Count -gt 0) {
+        Write-Output "  NOTICE: this $runName writes the framework's $($rewrite.Relative) as released. $($parts -join ' ') Put rules of your own in the root .gitignore: $($rewrite.Relative) is the framework's file, and every update rewrites it."
+    }
+    if ($warning) { Write-Output "  $warning" }
+}
+
 
 Write-Output ""
 Write-Output "Each developer should run  $followUpPowerShell scripts/framework-doctor.ps1  once on their own machine."
@@ -1701,7 +2954,7 @@ Write-Output "Each developer should run  $followUpPowerShell scripts/framework-d
 # The audit log is ignored on purpose (it is per-machine state).
 $script:IgnoreUnanswered = $false
 $ignoredAfterCopy = Get-IgnoredShippedPaths
-$hiddenShipped = @($ignoredAfterCopy | Where-Object { $_ -and $_ -notin $persistentCopyIfAbsent })
+$hiddenShipped = @($ignoredAfterCopy | Where-Object { $_ -and $_ -notin $persistentCopyIfAbsent -and -not $teamSkillPaths.Contains($_) })
 if ($hiddenShipped.Count -gt 0) {
     $hiddenSummary = @($hiddenShipped | Group-Object { if ($_.Contains('/')) { $_.Split('/')[0] + '/' } else { $_ } } | Sort-Object Name |
         ForEach-Object { if ($_.Count -gt 1) { "$($_.Name) ($($_.Count) files)" } else { $_.Group[0] } }) -join ', '
@@ -1709,12 +2962,100 @@ if ($hiddenShipped.Count -gt 0) {
 } elseif ($script:IgnoreUnanswered) {
     Write-Output "NOTE: Git could not say whether your ignore rules hide any of the framework's files; check git status --ignored before committing."
 }
+# This release ignores the audit log, so a copy a team tracked under an older one stays tracked and nothing else would say so.
+# Asked once, for an update or brownfield install (greenfield has nothing tracked), and only answered with a command: the installer
+# never changes the index. The preflight has already refused routed Git state and a repository Git cannot read, so $null is Git
+# failing this one question inside a work tree; @() is not tracked, or no work tree. Git folds case only below the folder it runs
+# in, and takes that folder's spelling from the disk, which a checkout on a case-insensitive disk keeps after Git recorded another
+# (MY APP/ for My App/), so a pathspec run from the target cannot find the log. The target's prefix is read instead and the log
+# asked for anywhere in the repository (an icase glob), then matched here to the prefix and name ignoring case. Each record is the
+# path from the repository root as Git records it, and whether the entry is skip-worktree (an 'S' or 's' tag in ls-files -v),
+# which git rm --cached refuses until the flag is cleared.
+$auditLogRelative = '.claude/ai-audit.log'
+function Get-TrackedAuditLog {
+    $gitPath = Get-WorkTreeGit
+    if (-not $gitPath) { return , @() }
+    $prefix = Invoke-GitRecords -GitPath $gitPath -Arguments @('-C', $tgt, 'rev-parse', '--show-prefix')
+    if ($null -eq $prefix) { return $null }
+    $prefix = (@($prefix) -join '').TrimEnd([char]13, [char]10)
+    $records = Invoke-GitRecords -GitPath $gitPath -Arguments @('--no-optional-locks', '-C', $tgt, 'ls-files', '-v', '-z', '--cached', '--full-name', '--', ":(top,icase,glob)**/$auditLogRelative")
+    if ($null -eq $records) { return $null }
+    # This target's log: the glob also finds the logs of other installs in the repository.
+    return , @(@($records) | Where-Object { $_.Length -gt 2 -and [string]::Equals($_.Substring(2), $prefix + $auditLogRelative, [StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { [pscustomobject]@{ Path = $_.Substring(2); Skipped = ($_[0] -ceq 'S' -or $_[0] -ceq 's') } })
+}
+# A path as a developer pastes it into PowerShell: bare when it holds only characters no shell reads specially, else in single
+# quotes with each quote doubled. git rm reads its argument as a pathspec, so a name with a glob character is given as :(literal).
+function Format-PastedGitPath {
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$Pathspec)
+    if ($Pathspec -and $Path -match '[\[\]*?\\]') { $Path = ":(literal)$Path" }
+    if ($Path -cmatch '^[A-Za-z0-9_./-]+$') { return $Path }
+    return "'" + $Path.Replace("'", "''") + "'"
+}
+if ($updateMode -or $adoptMode) {
+    $trackedLog = Get-TrackedAuditLog
+    if ($null -eq $trackedLog) {
+        Write-Output "CANT-VERIFY: Git could not say whether it tracks $auditLogRelative, which this release ignores (.claude/.gitignore), so this $runName cannot tell you whether to untrack it. From the repository root, run  git ls-files -- `":(icase,glob)**/$auditLogRelative`"  and, if it prints this folder's path, untrack that path with  git rm --cached -- <path>  as docs/upgrade-checklist.md describes, and commit that with the copied files."
+    } elseif ($trackedLog.Count -gt 0) {
+        # One name per spelling: an unmerged entry has a record for each stage.
+        $logPaths = @($trackedLog | ForEach-Object { $_.Path } | Select-Object -Unique)
+        $untrack = "git rm --cached -- $(@($logPaths | ForEach-Object { Format-PastedGitPath -Path $_ -Pathspec }) -join ' ')"
+        $how = "From the repository root, untrack it with  $untrack"
+        if (@($trackedLog | Where-Object { $_.Skipped }).Count -gt 0) {
+            $how = "Git marks it skip-worktree, which git rm refuses. From the repository root, untrack it with  git update-index --no-skip-worktree -- $(@($logPaths | ForEach-Object { Format-PastedGitPath -Path $_ }) -join ' ')  and then  $untrack"
+        }
+        Write-Output "NOTICE: Git tracks $($logPaths -join ', '), which this release ignores (.claude/.gitignore). It is local hook telemetry, not compliance evidence, and every developer's copy differs. $how  and commit that with the copied files; your local file stays. An older CLAUDE.md that said to keep it in version control is superseded; docs/upgrade-checklist.md has the step and says what to check if Git refuses."
+    }
+}
+# A tracked file Git is told not to see local changes to (skip-worktree or assume-unchanged) hides a framework file as an ignore
+# rule does, and check-ignore never reports it: the file this run wrote there shows nowhere in git status, so "commit the copied
+# files" keeps the team's committed version. Named when this run wrote it (a preserved or protected file is unchanged), as Git
+# spells it, with the audit log left out as above. The installer never changes the index, so the list read before the copy
+# holds. A tag cannot say which flag a path carries, and one update-index naming both --no- options clears only one, so each
+# flag has its own command, which is a no-op on a path without it.
+$flaggedAfterCopy = Get-GitSkippedFiles
+# Empty also when this installer cannot run Git (a greenfield runs no Git preflight): inside a repository that is "could not say".
+if ($null -ne $flaggedAfterCopy -and $flaggedAfterCopy.Count -eq 0 -and -not (Get-WorkTreeGit)) {
+    try { if (Test-GitRepositoryEvidence -Path $tgt) { $flaggedAfterCopy = $null } } catch { $flaggedAfterCopy = $null }
+}
+if ($null -eq $flaggedAfterCopy) {
+    Write-Output "NOTE: Git could not say whether it is told not to see local changes to any of the framework's files (skip-worktree or assume-unchanged), which would leave them out of a commit; run  git ls-files -v  before committing: a file tagged S or a lower-case letter is one."
+} elseif ($flaggedAfterCopy.Count -gt 0) {
+    $wroteShipped = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($relative in $ordinaryApplyPaths) { if ($relative -notin $persistentCopyIfAbsent) { [void]$wroteShipped.Add($relative) } }
+    # The layout move rewrites both instruction files.
+    if ($layoutMove) { [void]$wroteShipped.Add('CLAUDE.md'); [void]$wroteShipped.Add('AGENTS.md') }
+    $flaggedShipped = [string[]]@($flaggedAfterCopy | Where-Object { $wroteShipped.Contains($_) })
+    if ($flaggedShipped.Count -gt 0) {
+        [Array]::Sort($flaggedShipped, [StringComparer]::Ordinal)
+        $flaggedNames = @($flaggedShipped | ForEach-Object { Format-PastedGitPath -Path $_ }) -join ' '
+        $updateIndex = "git -C $(Format-PastedGitPath -Path $tgt) update-index"
+        Write-Output "WARNING: Git is told not to see local changes to $($flaggedShipped.Count) of the framework's own files (skip-worktree or assume-unchanged), so committing this install leaves them out and teammates will not get them: $($flaggedShipped -join ', '). To make Git show them, run both  $updateIndex --no-skip-worktree -- $flaggedNames  and  $updateIndex --no-assume-unchanged -- $flaggedNames  (one command naming both options clears only one flag), then commit them with the copied files."
+    }
+}
 if ($skillsLeftActive.Count -gt 0) {
     [Console]::Error.WriteLine('  Every other step of this update is done. After deleting what is named above, continue with docs/upgrade-checklist.md.')
     exit 3
 }
 if ($updateMode) {
-    Write-Output "Done (update). Framework-owned machinery refreshed; the listed protected paths were left untouched; .claude/settings.json was backed up and refreshed."
+    if ($Reinstall) {
+        Write-Output "Done (reinstall). Every file Git tracked in the cleared folders and every file this release or its retirement ledger names was deleted, and this release was installed fresh; protected files, files Git does not track, and other files outside those folders were left in place."
+        Write-Output "  The previous framework files are in commit $reinstallCommit, HEAD when this reinstall ran; no backup folder was written."
+        Write-Output "  .claude/settings.json was written fresh from this release: re-add your own entries (permissions, hooks, env) from  git show ${reinstallCommit}:.claude/settings.json"
+        Write-Output "  Restore any other deleted file with  git checkout $reinstallCommit -- <path>"
+        # Neither shipped by this release nor a retired framework file: an older release's file, or your team's own.
+        $notShipped = @($reinstallSweep | Where-Object { -not $incoming.ByPath.ContainsKey($_) -and -not $retirementLedger.ContainsKey($_) })
+        if ($notShipped.Count -gt 0) {
+            Write-Output "  Deleted $($notShipped.Count) file(s) that neither this release nor its retirement ledger names, so each is an older release's file or your team's own (a skill, command, agent, hook or rule): $($notShipped -join ', '). They are in commit $reinstallCommit."
+        }
+        if ($reinstallKept.Count -gt 0) {
+            $keptShown = @($reinstallKept | Select-Object -First 20) -join ', '
+            if ($reinstallKept.Count -gt 20) { $keptShown += ", and $($reinstallKept.Count - 20) more" }
+            Write-Output "  Kept $($reinstallKept.Count) file(s) Git does not track under the cleared folders (ignored or untracked, so not in commit ${reinstallCommit}): $keptShown."
+        }
+    } else {
+        Write-Output "Done (update). Framework-owned machinery refreshed; the listed protected paths were left untouched; .claude/settings.json was backed up and refreshed."
+    }
     Write-Output "  Reconcile protected rules and verify the update with docs/upgrade-checklist.md."
     Write-Output "  Next: review the diff, run  $followUpPowerShell scripts/docs-sync-check.ps1 , then commit."
 } elseif ($adoptMode) {
@@ -1725,42 +3066,44 @@ if ($updateMode) {
     Write-Output "tooling that must be consolidated with /adopt; .claude/adoption-pending.json records the inventory."
     if ($moved.Count -gt 0) { Write-Output "Moved to docs/pre-adoption/ (this install would have overwritten them): $($moved -join ', ')" }
     if ($leftInPlace.Count -gt 0) { Write-Output "Left where they were: $($leftInPlace -join ', ')" }
-    if ($keptOutEntries.Count -gt 0) { Write-Output "Kept out of Git - you had gitignored these, and they may hold secrets: $(@($keptOutEntries | ForEach-Object { $_.OriginalRelative }) -join ', '). $archiveIgnoreRelative lists their archives; keep per-developer settings in files Git ignores, such as .claude/settings.local.json." }
+    $keptOutHeld = @($keptOutEntries | Where-Object { $keptOutLeaks -notcontains $_ })
+    if ($keptOutLeaks.Count -gt 0) { Write-Output "CANT-VERIFY: Git does not ignore the archives of these files, which you had gitignored or told Git not to see your changes to, and they may hold secrets: $(@($keptOutLeaks | ForEach-Object { $_.OriginalRelative }) -join ', '). Do not commit them: move them out of the repository, or give each an ignore line in the root .gitignore." }
+    if ($keptOutHeld.Count -gt 0) { Write-Output "Kept out of Git - you had gitignored these, or told Git not to see your changes to them, and they may hold secrets: $(@($keptOutHeld | ForEach-Object { $_.OriginalRelative }) -join ', '). $archiveIgnoreRelative lists their archives; keep per-developer settings in files Git ignores, such as .claude/settings.local.json." }
     # Without Git's answer an archived original may still be one you had gitignored.
-    if ($moved.Count -gt 0 -and $null -eq $ignoredShippedPaths) { Write-Output "Some may be files you had gitignored: check docs/pre-adoption/ for secrets before committing." }
+    if ($moved.Count -gt 0 -and ($null -eq $ignoredShippedPaths -or $null -eq $archiveSkipped)) { Write-Output "Some may be files you had gitignored: check docs/pre-adoption/ for secrets before committing." }
     Write-Output ""
     Write-Output "Next steps in the target repo:"
     Write-Output "  1. Review and commit the copied files (they are team-shared config, not local settings)."
-    Write-Output "  2. A DEVELOPER must start a Claude Code session in the target repo and type:  /adopt"
-    Write-Output "     - /adopt is developer-initiated: AI agents and the model CANNOT invoke it, and it"
-    Write-Output "       only exists inside a session started in the target repo."
-    Write-Output "     - Do NOT run /bootstrap instead - it would skip the archive/merge/provenance flow."
-    Write-Output "       The SessionStart hook and docs-sync-check flag this"
-    Write-Output "       repo until /adopt has run."
+    Write-Output "  2. A developer starts a Claude Code session, or an interactive Copilot CLI session, in the"
+    Write-Output "     target repo and must type:  /adopt"
+    Write-Output "     It merges the earlier material into AGENTS.md, then runs /bootstrap. Only a developer can"
+    Write-Output "     start it. Do NOT run /bootstrap instead: it would skip the archive, merge and provenance steps."
+    Write-Output "  3. docs/getting-started.md walks the developer from here to a first reviewed fix."
+    Write-Output "  Until /adopt has run, new sessions show a reminder and docs-sync-check fails by design;"
+    Write-Output "  neither is a defect to fix."
     Write-Output ""
     Write-Output "  IF YOU ARE AN AI AGENT running this installer: your task is NOT complete until you"
-    Write-Output "  have done step 1 (commit the copied files) and then EITHER told the developer to start a"
-    Write-Output "  Claude Code session in the target repo and type /adopt, OR run headless adoption yourself:"
-    Write-Output "  invoke the adopt workflow with a --headless directive (use .github/prompts/adopt.prompt.md,"
-    Write-Output "  or read .claude/commands/adopt.md and follow its 'Headless mode'). Headless adoption"
-    Write-Output "  PREPARES a PR: it creates the adopt-ai-framework branch, archives and screens the"
-    Write-Output "  originals, and STAGES every AGENTS.md/TECH_DEBT merge for a human to review - it does NOT"
-    Write-Output "  apply untrusted discovered content and does NOT open or merge the PR, so a person still"
-    Write-Output "  approves the staged changes. Do not replicate it by hand - run the real workflow (headless)"
-    Write-Output "  or hand off to a developer. Report whichever you did as the next step in your final summary."
+    Write-Output "  have done step 1 (commit the copied files) and then told the developer to start a"
+    Write-Output "  Claude Code or interactive Copilot CLI session in the target repo and type /adopt."
+    Write-Output "  Report that as the required next step in your final summary. Do not run /adopt yourself or"
+    Write-Output "  replicate it by hand. Only if the developer asked you for unattended adoption, follow"
+    Write-Output "  'Headless mode' in .claude/commands/adopt.md instead: it prepares a branch with every merge"
+    Write-Output "  staged for a person to review, and opens or merges nothing."
 } else {
     Write-Output "Done. Next steps in the target repo:"
     Write-Output "  1. Review and commit the copied files (they are team-shared config, not local settings)."
-    Write-Output "  2. A DEVELOPER must start a Claude Code session in the target repo and type:  /bootstrap"
-    Write-Output "     - /bootstrap is developer-initiated: AI agents and the model CANNOT invoke it, and it"
-    Write-Output "       only exists inside a session started in the target repo."
-    Write-Output "  3. Until /bootstrap has run, docs-sync-check FAILS by design - that is expected at this"
-    Write-Output "     stage, not a defect to fix. After it has run, verify:  $followUpPowerShell scripts/docs-sync-check.ps1"
-    Write-Output "  4. Review the generated AGENTS.md - it is canonical; CLAUDE.md only imports it (see docs/enforcement-surfaces.md)."
+    Write-Output "  2. A developer starts a Claude Code session, or an interactive Copilot CLI session, in the"
+    Write-Output "     target repo and must type:  /bootstrap"
+    Write-Output "     It reads the code and writes AGENTS.md, which every AI tool in the repo follows; review it"
+    Write-Output "     afterwards. Only a developer can start it."
+    Write-Output "  3. docs/getting-started.md walks the developer from here to a first reviewed fix."
+    Write-Output "  Until /bootstrap has run, new sessions show a reminder and docs-sync-check fails by design;"
+    Write-Output "  neither is a defect to fix. After it has run, verify:  $followUpPowerShell scripts/docs-sync-check.ps1"
     Write-Output ""
     Write-Output "  IF YOU ARE AN AI AGENT running this installer: your task is NOT complete until you"
-    Write-Output "  have done step 1 and then told the developer, explicitly, to start a Claude Code"
-    Write-Output "  session in the target repo and type /bootstrap. Report that as the required manual next"
-    Write-Output "  step in your final summary. Do not attempt /bootstrap yourself or replicate it by hand."
+    Write-Output "  have done step 1 and then told the developer, explicitly, to start a Claude Code or an"
+    Write-Output "  interactive Copilot CLI session in the target repo and type /bootstrap. Report that as the"
+    Write-Output "  required manual next step in your final summary."
+    Write-Output "  Do not attempt /bootstrap yourself or replicate it by hand."
 }
 exit 0

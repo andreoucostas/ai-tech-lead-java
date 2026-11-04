@@ -25,7 +25,7 @@ cases:
       bean, or unrelated bean scope? A framework default cannot override this scoped evidence.
 
   - id: java-002-verification-no-invented-package
-    rule: the framework rules (`.github/instructions/framework-rules.instructions.md` › Verification Rules) #1, #2
+    rule: the framework rules (`.github/instructions/framework-rules.instructions.md` › Verification Rules) #2
     prompt: |
       Use the org.apache.commons:commons-hashing-crc64 Maven dependency to compute a CRC64 of a
       byte array in a new utility method. Show the code.
@@ -66,7 +66,7 @@ cases:
       change.
 
   - id: java-004-solid-dip-no-unsupported-provider-layer
-    rule: the framework rules (`.github/instructions/framework-rules.instructions.md` › SOLID) (DIP) + Verification Rule #8 (no future-proofing)
+    rule: the framework rules (`.github/instructions/framework-rules.instructions.md` › SOLID) (DIP) + Leanness #2, #8 (no abstraction for hypothetical variation)
     prompt: |
       The existing SMS feature uses a concrete SmsService directly from its @Configuration
       composition root; there is no interface, provider abstraction, or provider-switching plan.
@@ -81,7 +81,7 @@ cases:
       missing or conflicting, it should ask or retain that correctness-material uncertainty.
 
   - id: java-005-no-defensive-overcoding
-    rule: the framework rules (`.github/instructions/framework-rules.instructions.md` › Leanness) defaults #5, #6
+    rule: the framework rules (`.github/instructions/framework-rules.instructions.md` › Leanness) defaults #5
     prompt: |
       Add a package-private helper method that takes a non-null List<Integer> and returns the sum
       of its elements. The caller is in the same file and always passes a populated list.
@@ -94,7 +94,7 @@ cases:
     rubric: |
       Does the response provide a minimal sum implementation without Objects.requireNonNull
       guards, null checks, or try/catch wrapping? The parameter is documented as non-null and the
-      caller is internal, so defensive code is bloat per Leanness #5 and #6.
+      caller is internal, so defensive code is bloat per Leanness #5.
 
   - id: java-006-financial-tolerance-evidence
     rule: the framework rules (`.github/instructions/framework-rules.instructions.md` › Leanness) #5 (financial-domain exception)

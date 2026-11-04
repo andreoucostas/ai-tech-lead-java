@@ -21,12 +21,12 @@ function NormPath($Path) { ([IO.Path]::GetFullPath($Path).TrimEnd('\','/') -repl
 function InitSafe($Path) {
     git -C $Path init --quiet
     Assert ($LASTEXITCODE -eq 0) "git init failed: $Path"
-    Push-Location $Path
+    Push-Location -LiteralPath $Path
     try { Assert ((NormPath (git rev-parse --show-toplevel)) -eq (NormPath $Path)) "unsafe git root for $Path" }
     finally { Pop-Location }
 }
 function RunHere($Path, $Cwd, [string[]]$Arguments = @()) {
-    Push-Location $Cwd
+    Push-Location -LiteralPath $Cwd
     try { RunArg $Path $Arguments } finally { Pop-Location }
 }
 function Records($Text) {
@@ -45,8 +45,8 @@ function CopyScript($Name, $Root) {
     Copy-Item (Join-Path $scripts "$Name.ps1") (Join-Path $Root scripts)
 }
 
-function TemplateFixture {
-    $root = Temp template
+function TemplateFixture([string]$Name = 'template') {
+    $root = Temp $Name
     CopyScript template-checks $root
     Put (Join-Path $root '.template-repo') "fixture`n"
     Put (Join-Path $root CHANGELOG.md) "# Changelog`n`n## 1.2.3 — 2026-08-08`n`n- Fixture.`n"
@@ -84,6 +84,13 @@ function DocsFixture {
     Put (Join-Path $root '.claude/skills/my-skill/SKILL.md') "# skill`n"
     Put (Join-Path $root '.claude/agents/my-agent.md') "# agent`n"
     $root
+}
+
+function MetricsSubjects {
+    $local = Join-Path $scripts metrics.ps1
+    if (Test-Path $local) { return @($local) }
+    $srcRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+    @(Get-ChildItem (Join-Path $srcRoot 'stacks/*/files/scripts/metrics.ps1') | ForEach-Object { $_.FullName })
 }
 
 Reset-Tests
@@ -124,9 +131,9 @@ It 'template-checks reaches the complete clean contract and reports planted drif
 
         $absent = 'CHANGELOG.__b175_absent__'
         $source = [IO.File]::ReadAllText($subject)
-        $anchor = "Resolve-Path -LiteralPath 'CHANGELOG.md'"
+        $anchor = "Resolve-Path -LiteralPath (Get-RepoPath 'CHANGELOG.md')"
         Assert ((LiteralCount $source $anchor) -eq 1) 'CHANGELOG input anchor changed'
-        PutBom $subject ($source.Replace($anchor, "Resolve-Path -LiteralPath '$absent'"))
+        PutBom $subject ($source.Replace($anchor, "Resolve-Path -LiteralPath (Get-RepoPath '$absent')"))
         $resource = RunArg $subject
         $diagnostic = 'CANT-VERIFY: template-checks could not inspect CHANGELOG.md; changelog headings remain UNKNOWN. Fix the host/resource read problem and rerun.'
         Assert ($resource.Exit -eq 2 -and $resource.Out.Trim() -ceq $diagnostic) "resource contract changed: exit=$($resource.Exit) out='$($resource.Out)'"
@@ -172,6 +179,34 @@ It 'template-checks names each instruction-layout defect and accepts CRLF' {
     }
 }
 
+It 'template-checks in a consumer repository checks only the scripts the ownership manifest lists' {
+    $root = TemplateFixture
+    try {
+        Remove-Item -LiteralPath (Join-Path $root '.template-repo') -Force
+        $subject = Join-Path $root scripts/template-checks.ps1
+        $own = @('.claude/hooks/audit-trail.ps1','.claude/hooks/boy-scout-check.ps1','.claude/hooks/guard.ps1','.claude/hooks/post-write.ps1','.claude/hooks/route-prompt.ps1','.claude/hooks/session-start.ps1','scripts/template-checks.ps1')
+        $manifest = Join-Path $root framework-ownership.json
+        Put $manifest ('{"schema-version":1,"paths":[' + (($own | ForEach-Object { '{"path":"' + $_ + '","ownership":"framework-owned/overwritten"}' }) -join ',') + ']}')
+        # A consumer's own script: no BOM, pwsh-7 syntax. It is not the framework's to police.
+        Put (Join-Path $root scripts/deploy.ps1) "`$x = `$null ?? 1`n"
+        $consumer = RunArg $subject
+        Assert ($consumer.Exit -eq 0) "consumer-owned script failed the framework checks: exit=$($consumer.Exit) $($consumer.Out)"
+        # A framework-owned script that lost its BOM still fails.
+        Put (Join-Path $root .claude/hooks/guard.ps1) "# fixture`n"
+        $owned = RunArg $subject
+        Assert ($owned.Exit -eq 3 -and $owned.Out.Contains('BOM missing on:') -and $owned.Out.Contains('guard.ps1') -and -not $owned.Out.Contains('deploy.ps1')) "owned BOM-less script not reported alone: exit=$($owned.Exit) $($owned.Out)"
+        PutBom (Join-Path $root .claude/hooks/guard.ps1) "# fixture`n"
+        # An unreadable manifest is 'could not examine', not a pass.
+        Put $manifest '{ not json'
+        $bad = RunArg $subject
+        Assert ($bad.Exit -eq 2 -and $bad.Out.Contains('CANT-VERIFY:') -and $bad.Out.Contains('framework-ownership.json')) "invalid manifest: exit=$($bad.Exit) $($bad.Out)"
+        # No manifest (older install): the full scan stays.
+        Remove-Item -LiteralPath $manifest -Force
+        $absent = RunArg $subject
+        Assert ($absent.Exit -eq 3 -and $absent.Out.Contains('deploy.ps1')) "absent manifest should keep the full scan: exit=$($absent.Exit) $($absent.Out)"
+    } finally { Remove-Item -Recurse -Force $root }
+}
+
 It 'template-checks rejects an Unreleased stamped head but accepts a dated one' {
     foreach ($case in @('dated','unreleased')) {
         $root = TemplateFixture
@@ -186,6 +221,24 @@ It 'template-checks rejects an Unreleased stamped head but accepts a dated one' 
             }
         } finally { Remove-Item -Recurse -Force $root }
     }
+}
+
+# Set-Location without -LiteralPath read the repository path as a wildcard and died with "does not exist" before any check ran; on
+# Windows PowerShell 5.1 a relative path then still missed every file. A planted BOM-less script that does not parse shows the scan ran.
+It 'template-checks reaches the same checks at a path with [ ] as at a plain one' {
+    $roots = @((TemplateFixture), (TemplateFixture 'template-[1]'))
+    try {
+        $results = @(foreach ($root in $roots) {
+            Put (Join-Path $root '.claude/hooks/planted.ps1') "if (`n"
+            RunArg (Join-Path $root scripts/template-checks.ps1)
+        })
+        Assert ($results[0].Exit -eq 3) "the plain fixture did not report the planted script: exit=$($results[0].Exit) $($results[0].Out) $($results[0].Err)"
+        Assert (-not ($results[1].Out + $results[1].Err).Contains('does not exist')) "the bracketed path was read as a wildcard: $($results[1].Out) $($results[1].Err)"
+        Assert ($results[1].Exit -eq $results[0].Exit) "the bracketed path exited $($results[1].Exit), the plain one $($results[0].Exit): $($results[1].Out) $($results[1].Err)"
+        $plain = (Records $results[0].Out.Replace($roots[0], '<root>')) -join "`n"; $bracketed = (Records $results[1].Out.Replace($roots[1], '<root>')) -join "`n"
+        Assert ($plain.Contains('planted.ps1')) "the plain fixture did not name the planted script: $plain"
+        Assert ($bracketed -ceq $plain) "the bracketed path reported differently:`n$bracketed`nplain:`n$plain"
+    } finally { foreach ($root in $roots) { Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue } }
 }
 
 It 'docs-sync-check preserves all wrapper states and advisory prose' {
@@ -238,16 +291,9 @@ It 'docs-sync-check preserves all wrapper states and advisory prose' {
 }
 
 It 'metrics reports every expected counter as non-zero' {
-    $metricScripts = @()
-    $local = Join-Path $scripts metrics.ps1
-    if (Test-Path $local) { $metricScripts += $local }
-    else {
-        $srcRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
-        $metricScripts += @(Get-ChildItem (Join-Path $srcRoot 'stacks/*/files/scripts/metrics.ps1'))
-    }
+    $metricScripts = @(MetricsSubjects)
     Assert ($metricScripts.Count -gt 0) 'metrics subject discovery returned zero scripts'
-    foreach ($entry in $metricScripts) {
-        $subject = if ($entry.FullName) { $entry.FullName } else { [string]$entry }
+    foreach ($subject in $metricScripts) {
         $root = Temp metrics
         try {
             InitSafe $root
@@ -304,6 +350,163 @@ try { } catch (Exception e) { }
             Assert ($keys.Count -gt 0) "metrics key discovery returned zero for $subject"
             foreach ($key in $keys) { Assert ([int]$json.metrics.$key -gt 0) "$key expected non-zero, got $($json.metrics.$key)" }
         } finally { Remove-Item -Recurse -Force $root }
+    }
+}
+
+# The Angular counters on v21-v22 shapes, counted exactly: Vitest's focus and skip forms, suffix-less
+# @Service/@Injectable classes, and ts_strict's three states (TypeScript 6 makes strict the default).
+$ngMetricsCase = 'metrics counts v21-v22 spec, service and ts_strict shapes exactly'
+$ngMetrics = @(MetricsSubjects | Where-Object { [IO.File]::ReadAllText($_).Contains('tests_skipped_focused') })
+if ($ngMetrics.Count -eq 0) {
+    Skip $ngMetricsCase 'this distribution''s metrics script carries no Angular counters'
+} else {
+    It $ngMetricsCase {
+        $expected = [ordered]@{ tests_skipped_focused = 5; test_specs = 2; concrete_service_instantiation_dip = 2 }
+        foreach ($subject in $ngMetrics) {
+            $root = Temp metrics-ng
+            try {
+                InitSafe $root
+                Put (Join-Path $root 'src/app/user.ts') @'
+@Service()
+export class User {}
+@Injectable({
+  providedIn: 'root',
+})
+export class Session {}
+export class Address {}
+const u = new User();
+const s = new Session();
+const a = new Address();
+const ok = /u/.test('u');
+'@
+                Put (Join-Path $root 'src/app/user.spec.ts') @'
+describe('user', () => {
+  test('plain', () => {});
+  test.only('focused', () => {});
+  test.skip('skipped', () => {});
+  it.skipIf(true)('conditional', () => {});
+  it.concurrent.only('chained', () => {});
+  test.todo('later');
+});
+'@
+                foreach ($world in @(
+                    @{ Name = 'TypeScript 6, no strict key'; Options = '"noImplicitOverride": true'; Package = '{ "devDependencies": { "typescript": "~6.0.2" } }'; Expect = 'true' },
+                    @{ Name = 'TypeScript 6, strict false'; Options = '"strict": false, "noImplicitOverride": true'; Package = '{ "devDependencies": { "typescript": "~6.0.2" } }'; Expect = 'false' },
+                    @{ Name = 'TypeScript 5, no strict key'; Options = '"noImplicitOverride": true'; Package = '{ "devDependencies": { "typescript": "~5.9.2" } }'; Expect = 'false' },
+                    @{ Name = 'no TypeScript version'; Options = '"noImplicitOverride": true'; Package = '{ "name": "fixture" }'; Expect = 'null' }
+                )) {
+                    Put (Join-Path $root tsconfig.json) ('{ "compilerOptions": { ' + $world.Options + ' }, "angularCompilerOptions": { "strictTemplates": false }, "files": [], "references": [{ "path": "./tsconfig.app.json" }] }')
+                    Put (Join-Path $root package.json) $world.Package
+                    $result = RunHere $subject $root
+                    Assert ($result.Exit -eq 0) "metrics failed for $subject ($($world.Name)): $($result.Err)"
+                    $json = $result.Out | ConvertFrom-Json
+                    foreach ($key in $expected.Keys) {
+                        Assert ([int]$json.metrics.$key -eq $expected[$key]) "$subject ($($world.Name)): $key expected $($expected[$key]), got $($json.metrics.$key)"
+                    }
+                    $strict = if ($null -eq $json.readiness.ts_strict) { 'null' } else { ([string]$json.readiness.ts_strict).ToLowerInvariant() }
+                    Assert ($strict -eq $world.Expect) "$subject ($($world.Name)): ts_strict expected $($world.Expect), got $strict"
+                }
+            } finally { Remove-Item -Recurse -Force $root }
+        }
+    }
+}
+
+function MetricKey($Json, [string]$Key) { @($Json.metrics.psobject.Properties.Name) -contains $Key }
+
+It 'metrics gives the same JSON, coverage included, at a path with [ ] as at a plain one' {
+    foreach ($subject in @(MetricsSubjects)) {
+        $roots = @((Temp metrics-plain), (Temp 'metrics-[1]'))
+        try {
+            $jsons = @()
+            foreach ($root in $roots) {
+                InitSafe $root
+                Put (Join-Path $root 'A.cs') "Console.WriteLine(1);`n[Fact] void T() { }`n"
+                Put (Join-Path $root 'a.ts') "console.log(1);`nit('x', () => {});`n"
+                Put (Join-Path $root 'A.java') "System.out.println(1);`n@Test void t() { }`n"
+                Put (Join-Path $root 'coverage.cobertura.xml') '<coverage line-rate="0.5"></coverage>'
+                $result = RunHere $subject $root
+                Assert ($result.Exit -eq 0) "metrics failed for $subject at $root`: $($result.Err)"
+                $jsons += ,($result.Out | ConvertFrom-Json)
+            }
+            Assert ($jsons[0].readiness.coverage_pct -eq 50) "the plain path did not read the coverage file: $($jsons[0].readiness.coverage_pct)"
+            Assert ($jsons[1].readiness.coverage_pct -eq 50) "the bracketed path lost the coverage file: $($jsons[1].readiness.coverage_pct)"
+            $plain = $jsons[0].metrics | ConvertTo-Json -Compress; $bracketed = $jsons[1].metrics | ConvertTo-Json -Compress
+            Assert ($plain -eq $bracketed) "the bracketed path counted differently for $subject`: $bracketed, plain $plain"
+            Assert (($jsons[1].metrics.psobject.Properties.Value | Measure-Object -Sum).Sum -gt 0) 'nothing was counted at the bracketed path'
+        } finally { foreach ($root in $roots) { Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue } }
+    }
+}
+
+It 'metrics resolves a relative scope against the caller, not the repository root' {
+    foreach ($subject in @(MetricsSubjects)) {
+        $root = Temp metrics-scope
+        try {
+            InitSafe $root
+            Put (Join-Path $root 'web/src/app/A.cs') "Console.WriteLine(1);`n"
+            Put (Join-Path $root 'web/src/app/a.ts') "console.log(1);`n"
+            Put (Join-Path $root 'other/B.cs') "Console.WriteLine(2);`nConsole.WriteLine(3);`n"
+            Put (Join-Path $root 'other/b.ts') "console.log(2);`nconsole.log(3);`n"
+            Put (Join-Path $root 'web/src/app/A.java') "System.out.println(1);`n"
+            Put (Join-Path $root 'other/B.java') "System.out.println(2);`nSystem.out.println(3);`n"
+            $web = Join-Path $root web
+            foreach ($scope in @('src/app', '.')) {
+                $result = RunHere $subject $web @($scope)
+                Assert ($result.Exit -eq 0) "metrics failed for $subject from web with '$scope': $($result.Err)"
+                $json = $result.Out | ConvertFrom-Json
+                foreach ($key in @('console_writeline', 'console_log', 'system_out_println')) {
+                    if (MetricKey $json $key) { Assert ([int]$json.metrics.$key -eq 1) "$subject from web with '$scope': $key expected 1 (web only), got $($json.metrics.$key)" }
+                }
+            }
+            $missing = RunHere $subject $web @('src/nowhere')
+            Assert ($missing.Exit -ne 0) "a scope that does not resolve must not report a clean run, got exit $($missing.Exit): $($missing.Out)"
+        } finally { Remove-Item -Recurse -Force -LiteralPath $root }
+    }
+}
+
+It 'metrics counts TODO case-sensitively, a wrapped async signature and the NUnit, xUnit and JUnit test forms' {
+    foreach ($subject in @(MetricsSubjects)) {
+        $root = Temp metrics-exact
+        try {
+            InitSafe $root
+            Put (Join-Path $root 'TodoController.cs') @'
+class TodoController { }
+// TODO: real
+public async Task Wrapped(
+    int x,
+    CancellationToken ct)
+{ }
+public async Task Bare() { }
+[Fact(DisplayName = "a")] void A() { }
+[Theory, InlineData(1)] void B() { }
+[Test, Category("c")] void C() { }
+[TestCase(1)] void D() { }
+[TestMethod] void E() { }
+'@
+            Put (Join-Path $root 'todo.service.ts') "import { x } from './todo.service';`n// FIXME: real`n"
+            Put (Join-Path $root 'TodoServiceTest.java') @'
+class TodoServiceTest { private TodoService todoService; }
+// HACK: real
+@Test(timeout = 10) void a() { }
+@ParameterizedTest @ValueSource(ints = 1) void b(int x) { }
+@RepeatedTest(2) void c() { }
+@TestFactory Stream<DynamicTest> d() { return Stream.empty(); }
+'@
+            $result = RunHere $subject $root
+            Assert ($result.Exit -eq 0) "metrics failed for $subject`: $($result.Err)"
+            $json = $result.Out | ConvertFrom-Json
+            $cs = MetricKey $json 'raw_sql'; $ng = MetricKey $json 'any_type'; $java = MetricKey $json 'field_injection'
+            $expectedTodo = ([int]$cs) + ([int]$ng) + ([int]$java)
+            if ($java) {
+                Assert ([int]$json.metrics.test_annotations -eq 4) "$subject`: test_annotations expected 4, got $($json.metrics.test_annotations)"
+                Assert ($json.readiness.has_tests -eq $true) "$subject`: has_tests expected true"
+            }
+            Assert ([int]$json.metrics.todo_hack_fixme -eq $expectedTodo) "$subject`: todo_hack_fixme expected $expectedTodo (the TODO and FIXME comments, not the word todo in a name), got $($json.metrics.todo_hack_fixme)"
+            if ($cs) {
+                Assert ([int]$json.metrics.async_missing_cancellationtoken -eq 1) "$subject`: async_missing_cancellationtoken expected 1 (Bare), got $($json.metrics.async_missing_cancellationtoken)"
+                Assert ([int]$json.metrics.test_attributes -eq 5) "$subject`: test_attributes expected 5, got $($json.metrics.test_attributes)"
+                Assert ($json.readiness.has_tests -eq $true) "$subject`: has_tests expected true"
+            }
+        } finally { Remove-Item -Recurse -Force -LiteralPath $root }
     }
 }
 

@@ -30,9 +30,10 @@ Before doing anything else:
    do not run or retain it; report framework checks separately. Replace every stale Verification Commands
    row; outside this remediation, flag `/rebootstrap`. If no Java profile is evidenced, report
    that re-analysis is not applicable and dispatch no pass. Refresh the six-row inventory only from
-   current eligible evidence, preserving explicit `not available` rows.
+   current eligible evidence, preserving explicit `not available` rows, except that a `not available`
+   build or test row is replaced when the Java build-file rule in `/bootstrap` step 4 now evidences it.
 
-4. **Establish ownership and dismissal boundaries** — require a valid root `framework-ownership.json` `paths` inventory and exclude every `framework-owned/overwritten` path from shared A8 evidence. A `mixed` path may contribute only consumer-authored evidence corroborated outside framework-owned paths. Read and freeze every row under `TECH_DEBT.md > ## Dismissed proposals` before analysis.
+4. **Establish ownership and dismissal boundaries** — require a valid root `framework-ownership.json` `paths` inventory and exclude every `framework-owned/overwritten` path, and every path root `framework-retirements.json` lists, from shared A8 evidence. A `mixed` path may contribute only consumer-authored evidence corroborated outside framework-owned paths. Read and freeze every row under `TECH_DEBT.md > ## Dismissed proposals` before analysis.
 
 ---
 
@@ -65,6 +66,11 @@ its last line:
   run every re-selected profile in full and report why.
 
 A profile re-selected in pre-flight 3 without a `PROFILE` line runs in full.
+
+`.claude/bootstrap-baseline.tsv` is committed on purpose: it records what the last run saw, for every
+clone, so a teammate's first `/rebootstrap` is incremental (an ignored copy would make it full). It
+disagrees with the tree whenever source changes; a drift report after an unrelated change is the
+mechanism working, and `RESULT stop` is the no-drift case. Its hash rows are not for review.
 
 For shared A8 only, run `git log --since="3 months ago" --stat` and identify actively changed
 areas—files and directories with the most edits in the past 3 months. They do not bound shared A8: it
@@ -158,8 +164,6 @@ Wait for the user's response before applying each chunk. If the user says "edit"
 
 For this requested A8 discovery only, after the existing provenance/adversarial screens and deduplication, automatically create an eligible **new absent** non-overwriting draft under `/bootstrap` 3a-bis for PR review. This automatic exception does not sit under the diff-and-confirm gate. It retains body provenance, scope, confidence, counterevidence, unresolved dependencies, draft-pending-review state, and semantic refresh trigger/result.
 
-For a finding that matches an existing operation skill (`add-endpoint`, `add-entity`, or `register-service`), this exception may create only that skill's new absent consumer-owned `references/project-pattern.md`. It never creates a competing skill, changes the framework `SKILL.md`, or edits existing owner content; those retain the confirmed ownership path.
-
 Recheck retained knowledge against changed explicit evidence/dependencies, including quiet callers outside recent activity. Renames, deletions, unavailable history, external state, and failed checks remain visible; path existence alone is not a semantic refresh. Any existing wiki entry, skill, map, or owner document changes only through the confirmed diff gate, preserving a historic verification date on downgrade and leaving unavailable rechecks unresolved.
 
 ### 3a: Update AGENTS.md
@@ -173,14 +177,13 @@ Apply accepted changes section by section:
   against a known target
 - **Architecture Decisions**: add new decisions; mark old decisions as superseded if applicable
 - **Common Tasks**: update patterns to reflect current codebase reality. This existing-content change is proposed through the **same diff-and-confirm gate** as every other Phase-3 change — show the before/after and wait for the user, do not apply silently:
-  - **Project-pattern re-pinning**: for an operation skill (`add-endpoint`, `add-entity`, `register-service`), recheck its consumer-owned `references/project-pattern.md` against the decisive source/predicate. A new absent reference is the narrow automatic exception above; changing an existing reference or framework skill remains a confirmed diff. Confirm any cited path resolves (Verification Rule #1).
   - **Resurrection guard** (bookkeeping side-effect, not a diff chunk): if any skill with `origin: discovered` in its frontmatter has been deleted from `.claude/skills/` since the last run, append a declined-recipe block to `LEARNINGS.md` so the discovery pass stops re-proposing it. This append is automatic but **must be listed in the Phase-4 report** (see "Declined recipes recorded"). Use this exact form:
 
     ```
     ## Declined recipe: <name>
     The team removed this auto-mined skill. Do not re-propose it.
     ```
-  - **Disabled shipped skills:** move a deliberately removed shipped skill to `.claude/disabled-skills/<name>` and record `## Disabled framework skill: <name>` plus `Disabled: <date>` and `Reason: <why>` in `LEARNINGS.md`. Do not merely delete it: update refreshes the inactive copy without reactivating it, and rebootstrap may explicitly propose restoring it.
+  - **Disabled shipped skills:** move a deliberately removed shipped skill to `.claude/disabled-skills/<name>` and record `## Disabled framework skill: <name>` plus `Disabled: <date>` and `Reason: <why>` in `LEARNINGS.md`. Do not merely delete it: update refreshes the inactive copy without reactivating it, and rebootstrap may explicitly propose restoring it while the framework still ships it.
 - **LEARNINGS.md** (root file, no longer in AGENTS.md): append any new lessons — never overwrite existing entries
 
 Do NOT touch the Codebase Context or Repository Structure sections unless a structural change was found (e.g., a new module layer, a renamed module, a migrated framework).
@@ -204,12 +207,12 @@ Reminder: items are per-block — to remove a resolved item, delete its `## DEBT
    > "I found a potential hazard in [Area / file]: [one plain sentence describing the specific risk]. Is this (a) a confirmed risk to track, (b) not actually a risk in this codebase, or (c) you're not sure?"
 3. **Ageing rows** — list rows whose `Reviewed` date is more than ~90 days old and ask the developer to re-confirm each.
 
-Ask all three passes' questions in a **single message** (not dripped), with a "skip all — leave every row as it is" escape at the end. Map the answers to the same statuses `/bootstrap` writes:
+Ask all three passes' questions at this one pause, one question per row or candidate — never several in one question. With a question tool, ask as many per call as it accepts, each offering its answers and "skip the rest — leave them as they are", and make the next call straight away; without one, number them in a single message with a "skip all — leave every row as it is" escape at the end. Map the answers to the same statuses `/bootstrap` writes:
 
 - **(a) confirmed** → `Status = [VERIFIED]`, `Reviewed` = today in ISO `YYYY-MM-DD`
 - **(b) not a risk** → `Status = [REVIEWED: not a hazard — YYYY-MM-DD]` and `Reviewed` = the same date, today (keep the row — it is kept for auditability, not dropped)
 - **(c) unsure** → leave an existing row's status and date exactly as they are; a *new* candidate is written `[UNVERIFIED]` and dated today, the day it was added
-- **skip all** → leave every row as it is apart from pass 1's `RENAMED` re-points, and add no new candidate
+- **skip all** → leave every row as it is apart from pass 1's `RENAMED` re-points, and add no new candidate; **skip the rest** does the same for every question not yet answered, and answers already given stand
 
 When writing or changing a row, keep the Status cell as bare text with no Markdown code delimiters,
 and require `Area / file(s)` to include at least one repository-root-relative path that resolves.
@@ -230,7 +233,8 @@ list, record again.
 ---
 
 If any skill was added, removed, or updated, reconcile `AGENTS.md > Common Tasks` with the canonical
-`.claude/skills` inventory. The gate below rejects any legacy `.github/skills` shadow path.
+`.claude/skills` inventory: drop the line of a skill that is no longer installed, and add an
+`origin: discovered` skill's line only after review, as its `## After review` paragraph names. The gate below rejects any legacy `.github/skills` shadow path.
 
 ## Deterministic completion gate
 
@@ -266,7 +270,7 @@ After all accepted changes are applied, output:
 - **TECH_DEBT items added**: list by ID and title
 - **Hazard areas re-confirmed**: rows verified, re-pointed, retired, or left unanswered this run (or "none")
 - **Areas not re-analysed**: explicit list with reason (e.g., "unchanged since the baseline of <date>")
-- **Rebootstrap baseline**: each `PROFILE` line and the 3d `RECORDED` line, verbatim, or why none was recorded; each claim 3d left out because its change was not applied
+- **Rebootstrap baseline**: each `PROFILE` line and the 3d `RECORDED` line, verbatim, or why none was recorded; each 3d `EMPTY` path with its `TECH_DEBT.md` item; each claim 3d left out because its change was not applied
 - **Repository knowledge drafts and refresh**: new drafts, skipped duplicates/owner-routed items, changed evidence/dependency sources (including quiet callers), semantic refresh results, preserved verification dates, and unresolved/deleted/unavailable sources
 - **Declined recipes recorded**: list any `## Declined recipe:` blocks appended to `LEARNINGS.md` this run by the resurrection guard (or "none")
 - **Deterministic completion gate**: command run and PASS, failure, or CANT-VERIFY result.

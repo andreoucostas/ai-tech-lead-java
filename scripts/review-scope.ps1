@@ -19,6 +19,18 @@ $script:PerFileLimit = 16MB
 $script:TotalFileLimit = 64MB
 $script:PrivateIndexPath = $null
 
+function Get-OrdinalUniqueSorted {
+    # Case-sensitive, culture-free dedupe and sort: Sort-Object -Unique folds case, which dropped one
+    # of two paths that differ only by letter case (the scanner checks membership case-sensitively).
+    param([object[]]$Values)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($value in @($Values)) { if ($null -ne $value) { [void]$set.Add([string]$value) } }
+    $array = New-Object 'string[]' $set.Count
+    $set.CopyTo($array)
+    [Array]::Sort($array, [StringComparer]::Ordinal)
+    return $array
+}
+
 function Invoke-GitBytes {
     param([string[]]$Arguments)
     $git = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -45,6 +57,11 @@ function Invoke-GitBytes {
     $startInfo.RedirectStandardError = $true
     $startInfo.EnvironmentVariables['GIT_OPTIONAL_LOCKS'] = '0'
     $startInfo.EnvironmentVariables['GIT_NO_LAZY_FETCH'] = '1'
+    # A caller's pathspec switches would change what the selection means: GIT_LITERAL_PATHSPECS reads the ':(literal)'
+    # prefix as part of the file name, so a selected path matches nothing. Removed for git only; this process keeps them.
+    foreach ($name in @('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS')) {
+        [void]$startInfo.EnvironmentVariables.Remove($name)
+    }
     if ($script:PrivateIndexPath) { $startInfo.EnvironmentVariables['GIT_INDEX_FILE'] = $script:PrivateIndexPath }
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $startInfo
@@ -65,20 +82,29 @@ function Invoke-GitBytes {
     }
 }
 
+# An entry is a link only when it is a reparse point whose LinkType is SymbolicLink or Junction, or that
+# reports a Target. Cloud-files folders (OneDrive) are reparse points with neither and are not links.
+# Never reduce this to the attribute alone, and never accept a link by anything looser than this test.
+function Test-IsLinkEntry {
+    param($Entry)
+    if (-not $Entry -or ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { return $false }
+    if ([string]$Entry.LinkType -in 'SymbolicLink', 'Junction') { return $true }
+    return ([string]($Entry.Target -join '')).Length -gt 0
+}
 function Get-SelectedPaths {
     param([string]$InputPath)
     if (-not $script:PathFilterSupplied) { return @() }
     try { $pathEntry = Get-Item -Force -LiteralPath $InputPath -ErrorAction Stop }
     catch [System.Management.Automation.ItemNotFoundException] { $pathEntry = $null }
     catch { throw "CANNOT EXAMINE: could not inspect path list '$InputPath': $($_.Exception.Message)" }
-    if (-not $pathEntry -or $pathEntry.PSIsContainer -or (($pathEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+    if (-not $pathEntry -or $pathEntry.PSIsContainer -or (Test-IsLinkEntry $pathEntry)) {
         throw "INVALID: path list is not a regular file: '$InputPath'."
     }
     $pathCursor = $pathEntry.FullName
     while ($pathCursor) {
         try { $pathAncestor = Get-Item -Force -LiteralPath $pathCursor -ErrorAction Stop }
         catch { throw "CANNOT EXAMINE: could not inspect path-list ancestry '$InputPath': $($_.Exception.Message)" }
-        if (($pathAncestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if (Test-IsLinkEntry $pathAncestor) {
             throw "INVALID: path list traverses a reparse point: '$InputPath'."
         }
         $pathParent = Split-Path -Parent $pathCursor
@@ -122,7 +148,7 @@ function Get-SelectedPaths {
             try { $item = Get-Item -Force -LiteralPath $cursor -ErrorAction Stop }
             catch [System.Management.Automation.ItemNotFoundException] { $item = $null }
             catch { throw "CANNOT EXAMINE: could not inspect repository path '$path': $($_.Exception.Message)" }
-            if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            if ($item -and (Test-IsLinkEntry $item)) {
                 throw "INVALID: repository path traverses a reparse point: '$path'."
             }
             $cursor = Split-Path -Parent $cursor
@@ -193,14 +219,14 @@ function Write-ReviewScopeBundle {
         if ($Name -eq 'staged') { $nameArgs = @('diff','--cached','--name-only','-z','--find-renames','--diff-filter=ACDMRTUXB','--') + $pathSpecs }
         elseif ($Name -eq 'unstaged') { $nameArgs = @('diff','--name-only','-z','--find-renames','--diff-filter=ACDMRTUXB','--') + $pathSpecs }
         else { $nameArgs = @('diff',$script:RangeExpression,'--name-only','-z','--find-renames','--diff-filter=ACDMRTUXB','--') + $pathSpecs }
-        $paths = @(& $readNames $nameArgs | Sort-Object -Unique)
+        $paths = @(Get-OrdinalUniqueSorted (& $readNames $nameArgs))
         $deletedArgs = @($nameArgs)
         $filterIndex = [Array]::IndexOf($deletedArgs, '--diff-filter=ACDMRTUXB')
         $deletedArgs[$filterIndex] = '--diff-filter=D'
         $renamedArgs = @($nameArgs)
         $renamedArgs[$filterIndex] = '--diff-filter=R'
-        $deletions = @(& $readNames $deletedArgs | Sort-Object -Unique)
-        $renames = @(& $readNames $renamedArgs | Sort-Object -Unique)
+        $deletions = @(Get-OrdinalUniqueSorted (& $readNames $deletedArgs))
+        $renames = @(Get-OrdinalUniqueSorted (& $readNames $renamedArgs))
         foreach ($capturedPath in @($paths + $deletions + $renames)) {
             if ($capturedPath -match '[\x00-\x1f"]') {
                 throw "CANNOT EXAMINE: Git path contains an unsupported control or quote character: '$capturedPath'."
@@ -208,9 +234,9 @@ function Write-ReviewScopeBundle {
         }
         $patchCheck = if ($emptySelection) { [pscustomobject]@{ Exit = 0; Bytes = [byte[]]@(); Error = '' } } else { Invoke-GitBytes $DiffArguments }
         if ($patchCheck.Exit -ne 0) { throw "CANNOT EXAMINE: git $Name stability read failed: $($patchCheck.Error.Trim())" }
-        $pathsCheck = @(& $readNames $nameArgs | Sort-Object -Unique)
-        $deletionsCheck = @(& $readNames $deletedArgs | Sort-Object -Unique)
-        $renamesCheck = @(& $readNames $renamedArgs | Sort-Object -Unique)
+        $pathsCheck = @(Get-OrdinalUniqueSorted (& $readNames $nameArgs))
+        $deletionsCheck = @(Get-OrdinalUniqueSorted (& $readNames $deletedArgs))
+        $renamesCheck = @(Get-OrdinalUniqueSorted (& $readNames $renamedArgs))
         $patch64 = [Convert]::ToBase64String([byte[]]@($patch.Bytes))
         $patchCheck64 = [Convert]::ToBase64String([byte[]]@($patchCheck.Bytes))
         if ($patch64 -cne $patchCheck64 -or ($paths -join "`0") -cne ($pathsCheck -join "`0") -or
@@ -233,19 +259,19 @@ function Write-ReviewScopeBundle {
         & $capturePatch 'staged' (@('diff','--cached','--binary','--full-index','--unified=0','--find-renames','--no-ext-diff','--no-textconv','--no-color','--src-prefix=a/','--dst-prefix=b/','--') + $pathSpecs)
         & $capturePatch 'unstaged' (@('diff','--binary','--full-index','--unified=0','--find-renames','--no-ext-diff','--no-textconv','--no-color','--src-prefix=a/','--dst-prefix=b/','--') + $pathSpecs)
         $untrackedArgs = @('ls-files','--others','--exclude-standard','-z','--') + $pathSpecs
-        $untracked = @(& $readNames $untrackedArgs | Sort-Object -Unique)
+        $untracked = @(Get-OrdinalUniqueSorted (& $readNames $untrackedArgs))
         foreach ($relative in $untracked) {
             $source = Join-Path $script:RepoRoot ($relative -replace '/', [IO.Path]::DirectorySeparatorChar)
             try { $entry = Get-Item -Force -LiteralPath $source -ErrorAction Stop }
             catch { throw "CANNOT EXAMINE: could not inspect untracked path '$relative': $($_.Exception.Message)" }
-            if ($entry.PSIsContainer -or (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            if ($entry.PSIsContainer -or (Test-IsLinkEntry $entry)) {
                 throw "CANNOT EXAMINE: untracked path is not a readable regular file: '$relative'."
             }
             $cursor = $entry.FullName
-            while (-not [string]::Equals($cursor, $script:RepoRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            while ($cursor -and -not [string]::Equals($cursor, $script:RepoRoot, [StringComparison]::OrdinalIgnoreCase)) {
                 try { $ancestor = Get-Item -Force -LiteralPath $cursor -ErrorAction Stop }
                 catch { throw "CANNOT EXAMINE: could not inspect untracked path '$relative': $($_.Exception.Message)" }
-                if ($ancestor -and (($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                if ($ancestor -and (Test-IsLinkEntry $ancestor)) {
                     throw "CANNOT EXAMINE: untracked path traverses a reparse point: '$relative'."
                 }
                 $cursor = Split-Path -Parent $cursor
@@ -270,14 +296,14 @@ function Write-ReviewScopeBundle {
             $source = Join-Path $script:RepoRoot ($relative -replace '/', [IO.Path]::DirectorySeparatorChar)
             try { $entry = Get-Item -Force -LiteralPath $source -ErrorAction Stop }
             catch { throw "CANNOT EXAMINE: could not inspect selected whole-file path '$relative': $($_.Exception.Message)" }
-            if ($entry.PSIsContainer -or (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            if ($entry.PSIsContainer -or (Test-IsLinkEntry $entry)) {
                 throw "CANNOT EXAMINE: selected whole-file path is not a readable regular file: '$relative'."
             }
             $cursor = $entry.FullName
-            while (-not [string]::Equals($cursor, $script:RepoRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            while ($cursor -and -not [string]::Equals($cursor, $script:RepoRoot, [StringComparison]::OrdinalIgnoreCase)) {
                 try { $ancestor = Get-Item -Force -LiteralPath $cursor -ErrorAction Stop }
                 catch { throw "CANNOT EXAMINE: could not inspect selected whole-file path '$relative': $($_.Exception.Message)" }
-                if ($ancestor -and (($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                if ($ancestor -and (Test-IsLinkEntry $ancestor)) {
                     throw "CANNOT EXAMINE: selected whole-file path traverses a reparse point: '$relative'."
                 }
                 $cursor = Split-Path -Parent $cursor
@@ -363,7 +389,7 @@ try {
     $cursor = $parent
     while ($cursor -and $cursor.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
         $entry = Get-Item -Force -LiteralPath $cursor -ErrorAction Stop
-        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "INVALID: output path traverses a reparse point: '$cursor'." }
+        if (Test-IsLinkEntry $entry) { throw "INVALID: output path traverses a reparse point: '$cursor'." }
         if ([string]::Equals($cursor, $tempRoot, [StringComparison]::OrdinalIgnoreCase)) { break }
         $cursor = Split-Path -Parent $cursor
     }

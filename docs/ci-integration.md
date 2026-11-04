@@ -153,12 +153,20 @@ feeds the required-builds merge check.
 - **Code Insights** — optionally publish leg 1/leg 2 verdicts to the PR view via the REST API
   (`/rest/insights/1.0/...`). Cosmetic on top of required builds, not a substitute.
 - **Renovate / Semgrep or SonarQube** — dependency and SAST scanning, each only for the ecosystems and
-  languages this repository evidences; `/security-review`'s "Standing scanners" section and the
+  languages this repository evidences; `/security-gate`'s "Standing scanners" section and the
   `dependency-audit` skill describe the setup.
 
 ## What CI still cannot gate
 
 Semantic standards — Leanness, SOLID beyond dependency direction, test *quality* beyond what the
 static analyzers catch — have no deterministic check. They are enforced by `/review` +
-`/security-review` before push and by human PR review. The required build is the floor, not the
+`/security-gate` before push and by human PR review. The required build is the floor, not the
 ceiling; see `docs/enforcement-surfaces.md` for the full guaranteed-vs-instructed matrix.
+
+**Reviewing a pull request locally:** run `git fetch origin`, check out the pull request's source
+branch with `git switch --detach origin/<source>`, then run `/review origin/<target>...HEAD` in
+Claude Code. The three dots review only what the pull request adds since it left `<target>`, and the
+checkout lets `/review`'s verification run on that code. For a pull request from a fork, run
+`git remote add fork <fork-url>` and `git fetch fork`, then `git switch --detach fork/<source>`
+instead. Copilot CLI may run its own built-in review for `/review`; there, ask for this framework's
+review skill by name.

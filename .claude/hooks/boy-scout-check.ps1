@@ -32,7 +32,8 @@ $resolvedMode = if ($Mode) {
 $candidateRoot = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..'))
 $repoRoot = (& git -C $candidateRoot rev-parse --show-toplevel 2>$null | Select-Object -First 1)
 if (-not $repoRoot) { exit 0 }
-$repoRoot = [IO.Path]::GetFullPath($repoRoot.Trim())
+# Git only gates the scan: state and scan root are the install itself, which may sit below the git root.
+$repoRoot = $candidateRoot
 
 $stateDir = Join-Path $repoRoot '.claude\.state'
 $queueFile = Join-Path $stateDir 'boy-scout-queue'
@@ -48,8 +49,8 @@ if ($resolvedMode -eq 'deliver') {
 }
 
 $changed = @()
-$changed += & git -C $repoRoot diff --name-only -- '*.java'
-$changed += & git -C $repoRoot diff --cached --name-only -- '*.java'
+$changed += & git -C $repoRoot diff --name-only --relative -- '*.java'
+$changed += & git -C $repoRoot diff --cached --name-only --relative -- '*.java'
 $changed += & git -C $repoRoot ls-files --others --exclude-standard -- '*.java'
 
 $files = $changed |
@@ -137,18 +138,18 @@ foreach ($f in $files) {
 if ($findings.Count -eq 0) { exit 0 }
 
 # Dedup: skip output when this finding set matches the last fire's output.
-$null = New-Item -ItemType Directory -Path $stateDir -Force
+[void][IO.Directory]::CreateDirectory($stateDir)
 $hashFile = Join-Path $stateDir 'last-boy-scout-hash'
 $joined = ($findings | Sort-Object) -join "`n"
 $sha1 = [System.Security.Cryptography.SHA1]::Create()
 $bytes = [System.Text.Encoding]::UTF8.GetBytes($joined)
 $currentHash = -join ($sha1.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
-if (Test-Path $hashFile) {
-    $prev = (Get-Content $hashFile -Raw)
+if (Test-Path -LiteralPath $hashFile) {
+    $prev = (Get-Content -LiteralPath $hashFile -Raw)
     if ($prev) { $prev = $prev.Trim() }
     if ($prev -eq $currentHash) { exit 0 }
 }
-Set-Content -Path $hashFile -Value $currentHash -Encoding ASCII
+Set-Content -LiteralPath $hashFile -Value $currentHash -Encoding ASCII
 
 $outLines = @("## Boy Scout candidates ($checked file(s) scanned)", '')
 foreach ($finding in $findings) { $outLines += "- $finding" }

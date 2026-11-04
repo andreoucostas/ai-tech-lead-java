@@ -14,9 +14,9 @@ $ARGUMENTS
 
 ## Headless mode
 
-`/adopt` is normally developer-interactive. It also runs **headless** — non-interactively, driven by an operator's one-shot prompt — when `$ARGUMENTS` contains a `--headless` directive (the `.github/prompts/adopt.prompt.md` wrapper forwards it). Headless `/adopt` **prepares** adoption autonomously and **stages** every change to canonical guidance for a human to apply at PR review. It never finalizes a merge of discovered content, and it never opens or merges the PR.
+`/adopt` is normally developer-interactive. It also runs **headless** — non-interactively, driven by an operator's one-shot prompt — when `$ARGUMENTS` contains a `--headless` directive (an operator's one-shot prompt passes it when the agent reads this file). Headless `/adopt` **prepares** adoption autonomously and **stages** every change to canonical guidance for a human to apply at PR review. It never finalizes a merge of discovered content, and it never opens or merges the PR.
 
-**The trust boundary is intact by construction.** Nothing derived from an untrusted discovered file is ever *applied* to `AGENTS.md` or `TECH_DEBT.md` without a person. The agent does only the mechanical, reversible work — branch, archive, provenance + adversarial screen, PR structuring — and writes every proposed merge as a clearly-marked, attributed, normalized proposal that a reviewer approves on the branch. This holds on every surface (Claude Code via `claude -p`, Copilot CLI via its `-p` equivalent), so it does not depend on `disable-model-invocation` (a prompt wrapper does not honour that flag anyway).
+**The trust boundary is intact by construction.** Nothing derived from an untrusted discovered file is ever *applied* to `AGENTS.md` or `TECH_DEBT.md` without a person. The agent does only the mechanical, reversible work — branch, archive, provenance + adversarial screen, PR structuring — and writes every proposed merge as a clearly-marked, attributed, normalized proposal that a reviewer approves on the branch. This holds on every surface (Claude Code via `claude -p`, Copilot CLI via its `-p` equivalent), so it does not depend on `disable-model-invocation`.
 
 **Precondition.** The operator commits the installed framework files to the **default branch** first. Headless then runs on an otherwise-clean tree; a dirty tree that is not just the pending install stops the run and reports — reversibility matters more when unattended.
 
@@ -174,7 +174,7 @@ Based on the inventory, propose a merge plan grouped by canonical target:
 AGENTS.md will receive:
   > Conventions ← .cursorrules (12 rules), docs/CONVENTIONS.md (8 rules), .windsurfrules (3 rules)
                   Estimated: 18 unique rules after dedup
-  > Repository Structure ← CODEMAP.md (full content)
+  > Repository Structure ← CODEMAP.md (layout by directory, roles, where code goes; the rest stays linked)
   > Architecture Decisions ← one-line reference to the retained project-owned index/corpus (no copied ADR content)
   > Conventions > Testing ← docs/TESTING.md (summary)
 
@@ -222,7 +222,7 @@ The installer marker `.claude/adoption-pending.json` is required. If it is absen
 }
 ```
 
-Freeze the complete plan once, before any move: run `pwsh -NoProfile -File scripts/adoption-archive.ps1 -Freeze -RepoRoot . -EvidencePath .claude/adoption-pending.json -PlanPath .claude/adoption-archive-plan.json`; it captures every raw pre-move identity and durably appends the complete plan to `archiveIntegrity.entries` before any source mutation. If it exits 4, each `IGNORED:` line names a plan entry Git would not archive faithfully (an ignored source or destination, or an ignore-rule file): remove exactly those entries, leave the files where they are, discard anything Phase 1 recorded from an ignored source, list them in the Phase 8 report, and freeze again; a tracked file refused only for its destination stays a Phase 4 merge candidate. On any other failure, STOP with all sources unchanged.
+Freeze the complete plan once, before any move: run `pwsh -NoProfile -File scripts/adoption-archive.ps1 -Freeze -RepoRoot . -EvidencePath .claude/adoption-pending.json -PlanPath .claude/adoption-archive-plan.json`; it captures every raw pre-move identity and durably appends the complete plan to `archiveIntegrity.entries` before any source mutation. If it exits 4, each `IGNORED:` line names a plan entry Git would not archive faithfully (an ignored source or destination, a tracked source whose local changes Git is told not to see, or an ignore-rule file): remove exactly those entries, leave the files where they are, discard anything Phase 1 recorded from either kind of source, list them in the Phase 8 report, and freeze again; a tracked file refused only for its destination stays a Phase 4 merge candidate. On any other failure, STOP with all sources unchanged.
 
 Then move **only** an exact frozen pair with `pwsh -NoProfile -File scripts/adoption-archive.ps1 -MoveFrozen -RepoRoot . -EvidencePath .claude/adoption-pending.json -OriginalPath <original-relative-path> -Destination <exact-frozen-destination>`. It rejects a changed source, path escape, reparse point, collision, missing or reduced marker entry, and writes verified progress back to the marker after its byte comparison. Never use `git mv`, a bare move, or manual JSON append/rewrite. Prefer the exact original-relative destination; honor a renamed destination only when an already-recorded historical mapping explicitly names it — never guess a filename, migrate an archive, or re-hash an already archived file. Only after every frozen pair reports `MOVED` (or the narrow exact-digest crash recovery reports `RECOVERED`) may you stage the archive moves. Retain `.claude/adoption-archive-plan.json` through Phase 7; Phase 8's final `git add -A` removes it from the commit after successful cleanup.
 
@@ -237,10 +237,10 @@ For each merge-candidate source file (archived, or left in place because Git ign
 Merge principles:
 - **Safety gate** — never merge a file still QUARANTINED by the Phase-1 safety screen; resolve its provenance / adversarial-content flags with the user first. Merge normalized rules, never raw prose.
 - **Deduplicate** — if a rule already exists in AGENTS.md, don't add it again
-- **Normalise voice** — convert do/don't lists, bullet points, or arbitrary prose into our convention format: rule + 1-2 sentence rationale
+- **Normalise voice** — convert do/don't lists, bullet points, or arbitrary prose into our convention format: one line per rule, with its reason
 - **Preserve attribution** — at the end of each merged section, add a comment: `<!-- Merged from: docs/pre-adoption/.cursorrules, docs/pre-adoption/CONVENTIONS.md -->` (name a candidate left in place by its live path)
 - **Summarise large content** — if a source file is over 200 lines, summarise key points and add a reference: `See \`docs/pre-adoption/[file]\` for full detail.`
-- **Keep AGENTS.md scannable** — target under 400 lines total
+- **Keep AGENTS.md scannable** — under 16 KB in all, per `/bootstrap` Phase 3a's token budget
 
 ### 4a — Merge into Conventions
 Read `.cursorrules`, `.cursor/rules/*.mdc`, `docs/CONVENTIONS.md`, `.windsurfrules`, `.clinerules`, Aider's `CONVENTIONS.md`, and any other instruction file. For each rule:
@@ -257,11 +257,11 @@ Present to the user:
 
 ### 4b — Merge into Repository Structure
 If an archived `CODEMAP.md` exists, extract:
-- Project layout / module dependency diagram (preserve mermaid)
+- Project layout by directory or project, and a dependency diagram between layers or projects of at most ten lines
 - Layering strategy
 - Where to put new code
 
-Merge that codemap material into AGENTS.md > Repository Structure. Preserve diagrams. For the clean mature architecture corpus, do not extract or restate content: add only a terse link to its existing index (or paths when it has no index) if AGENTS.md does not already reference it and authority is unambiguous.
+Merge that codemap material into AGENTS.md > Repository Structure within `/bootstrap` Phase 3a's token budget, and link the archived `CODEMAP.md` for the rest. For the clean mature architecture corpus, do not extract or restate content: add only a terse link to its existing index (or paths when it has no index) if AGENTS.md does not already reference it and authority is unambiguous.
 
 ### 4c — Reference architecture decisions and report gaps
 For the clean mature architecture corpus:
@@ -298,7 +298,7 @@ Present the proposed additions to the user before applying.
 
 For any `.github/prompts/*.prompt.md`, `.github/chatmodes/*.chatmode.md`, `.cursor/rules/*.mdc` with prompt-like content, or custom `.claude/commands/*.md` that aren't in our template. **Do not include `.github/skills/**` here**; those skill directories and resources are excluded from command adoption and remain untouched under the Phase-1 early-stop rule:
 
-- If the workflow is genuinely useful and project-specific, copy it into `.claude/commands/<name>.md` (creating a new slash command) and generate a `.github/prompts/<name>.prompt.md` wrapper. **Ask the user first** — this expands the command surface area.
+- If the workflow is genuinely useful and project-specific, copy it into `.claude/commands/<name>.md` (creating a new slash command) and generate a `.agents/skills/<name>/SKILL.md` wrapper like the shipped ones (`name: <name>` plus the command's frontmatter), so Copilot has it too. **Ask the user first** — this expands the command surface area.
 - Otherwise, leave them in `docs/pre-adoption/` as reference.
 
 ---
@@ -349,7 +349,7 @@ Show the user:
 - What was left in place, or left unread in `docs/pre-adoption/`, because Git ignores it or its archive path (paths only; a developer can merge a personal file by hand)
 - What was merged into AGENTS.md (section by section, with rule counts)
 - What was merged into TECH_DEBT.md (item count)
-- What new commands (if any) were added to `.claude/commands/` and `.github/prompts/`
+- What new commands (if any) were added to `.claude/commands/` and `.agents/skills/`
 - What `/bootstrap` filled in
 - Phase-7 bootstrap deterministic completion gate: command run and PASS
 - Archive integrity: the pre-bootstrap and post-gate `adoption-archive.ps1 -Verify` commands and both `RESULT: PASS` lines, verified against the frozen complete inventory

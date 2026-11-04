@@ -12,9 +12,18 @@ and an aggregator POM are only locators after that evidence.
 For each durable category — **build**, **test**, **format**, **lint**, **migration/deploy**, and
 **data-validation** — use an exact command only when committed repository evidence names it:
 AGENTS.md conventions, CI definitions, scripts/task runners, manifests, or tool configuration.
-Record that exact evidence path with the command. If a category has no applicable profile or
-evidenced command, report `not available (no evidenced command)`; never invent `mvn verify`,
-`gradle build`, or another command from this distribution's name.
+Record that exact evidence path with the command. A committed Java build file evidences **build** and
+**test** only, run at its build root (the Maven reactor root, or the directory holding
+`settings.gradle[.kts]`). Maven: a `pom.xml` evidences `test-compile`, and `test` when the build has
+test sources (`src/test/java`) and a test dependency (JUnit, TestNG or `spring-boot-starter-test`),
+through the committed wrapper (`./mvnw`) else `mvn`. Gradle: only a committed wrapper
+(`gradlew`/`gradlew.bat` with `gradle/wrapper/gradle-wrapper.properties`) evidences
+`./gradlew testClasses`, and `./gradlew test` under the same test-source condition; without one,
+Gradle evidences neither. Record the build file and wrapper as the evidence. A `settings.gradle[.kts]`
+or aggregator POM with no module build file evidences neither; format, lint, migration/deploy and
+data-validation still need explicit evidence. If a category has no applicable profile or evidenced
+command, report `not available (no evidenced command)`; never invent `mvn verify`, `gradle build`,
+or another command from this distribution's name alone.
 
 ## Java application defaults (only when Java application markers exist)
 
@@ -32,6 +41,7 @@ evidenced command, report `not available (no evidenced command)`; never invent `
 
 ### Dependency Injection
 - **DIP (see the framework rules (`.github/instructions/framework-rules.instructions.md` › SOLID))**: derive a service seam, registration, and scope from first-party project evidence and correctness needs. Do not introduce an interface or DI container solely from this default; preserve an evidenced dependency boundary. Data carriers (DTOs, entities, value objects, configuration properties) are not services and get no interface.
+- **Mechanism**: when project evidence selects a Java service seam, follow its established composition root (component scanning, or `@Configuration` classes with `@Bean` methods), bean scope, injection style, and interface/concrete shape; this framework selects none of them.
 - Where the project already evidences DI, follow its established scope and composition-root conventions; this default does not choose singleton, prototype, request, or session scope.
 - Follow the project’s evidenced composition-root location and registration mechanism; do not select component scanning, `@Bean` methods, or the `@SpringBootApplication` class from this default.
 - Follow the project’s evidenced injection style. Where none is evidenced, prefer constructor injection to `@Autowired` field injection in new code.
@@ -122,12 +132,15 @@ Choose the level by what the test actually exercises — *push each test to the 
 - Domain / application logic (rules, calculations, branching, validation) → unit-dense.
 - Cross-cutting paths (routing, request binding, data access, auth, serialization) → use the
   repository's established integration boundary (for example a Spring Boot test slice such as
-  `@WebMvcTest` with `MockMvc` or `@DataJpaTest`, `@SpringBootTest`, or Testcontainers where already
-  evidenced); exercise the real pipeline, don't invent or over-mock it.
+  `@WebMvcTest` with `MockMvc`, `@SpringBootTest`, or a test-owned database for data access, such as
+  Testcontainers, where already evidenced); exercise the real pipeline, don't invent or over-mock it.
+- Structured outputs (reports, exports, generated files, mapped rows) → a checked-in expected-output
+  file built from a small curated input, scrubbed and small enough to read in review; re-accepting
+  it is an assertion edit.
 - Critical journeys → a sparse top layer of full-stack behavioral checks. Few, high-value.
 - Boundary-heavy / gateway services → weight toward integration (honeycomb / risk-based), not unit.
 - Anti-shape: the inverted suite (mostly slow end-to-end tests over a thin unit base). Slow + flaky = wrong shape.
 
 ### Test determinism
-- Tests must be deterministic and hermetic: no real network, clock, randomness, filesystem, or inter-test order dependence. An intermittently-failing test is worse than none — it trains the team to ignore red.
+- Tests must be deterministic and hermetic: no real network, clock, randomness, shared database or environment, filesystem beyond checked-in fixture files, or inter-test order dependence. A database the test owns and resets per run is hermetic, but slower: keep it for risks that live in the engine. An intermittently-failing test is worse than none — it trains the team to ignore red.
 - Pin time behind an abstraction (an injected `java.time.Clock`); seed or stub randomness; isolate state between tests.

@@ -1,6 +1,7 @@
 ---
-agent: agent
-description: One-time bootstrap — analyse this repository, selecting the Java profile only when repository evidence supports it, then populate AGENTS.md and TECH_DEBT.md.
+name: bootstrap
+description: "One-time framework setup: evidence-select the Java profile, run its analysis passes, then populate project setup artifacts and report bounded repository-knowledge discovery. Developer-initiated only."
+disable-model-invocation: true
 ---
 
 Read `.claude/commands/bootstrap.md` in this repository, then execute the bootstrap workflow defined there.
@@ -11,4 +12,4 @@ Run the full pipeline. The only pauses are the ones the workflow defines (Phase 
 
 ## Notes
 
-${input:notes:Optional — anything specific about this codebase the bootstrap should know}
+The notes are the text after `/bootstrap`: anything specific about this codebase the bootstrap should know. Use them wherever `.claude/commands/bootstrap.md` says `$ARGUMENTS`; there may be none.

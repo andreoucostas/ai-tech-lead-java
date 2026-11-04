@@ -24,8 +24,8 @@ function New-BoyScoutFixture([string]$PowerShellHook) {
 
 Reset-Tests
 
-# Every shipped PowerShell hook must degrade safely on empty and malformed input. Running from a
-# throwaway directory also proves incidental relative writes do not depend on the framework source tree.
+# Every shipped PowerShell hook must degrade safely on empty and malformed input. Each runs as a copy in
+# a throwaway directory, so no write it makes lands in the framework source tree.
 $subjects = @(Get-ChildItem -LiteralPath $hooks -Filter *.ps1 -File | Sort-Object Name)
 if ($subjects.Count -eq 0) { throw 'PowerShell hook discovery returned zero subjects' }
 $cwd = Join-Path ([IO.Path]::GetTempPath()) ('pshookcwd-' + [guid]::NewGuid().ToString('N'))
@@ -35,7 +35,7 @@ try {
     foreach ($subject in $subjects) {
         It "$($subject.Name) degrades safely on empty and malformed stdin" {
             foreach ($inputText in @('', 'not json {')) {
-                $result = Invoke-Hook $subject.FullName $inputText
+                $result = Invoke-Hook (Copy-HookInto $subject.FullName $cwd) $inputText
                 Assert ($result.Exit -eq 0) "input '$inputText': $($subject.Name) exited $($result.Exit): $($result.Err)"
             }
         }
@@ -46,6 +46,59 @@ try {
 }
 
 $boyScout = Join-Path $hooks 'boy-scout-check.ps1'
+# The dedup record is named literally: to a non-literal Test-Path a folder name such as 'Dev [App]' is a
+# wildcard pattern, the record is never found, and every Stop repeats the same candidates.
+It 'boy-scout repeats no unchanged finding set in a repository folder named with brackets' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('boybracket-' + [guid]::NewGuid().ToString('N'))
+    $repo = Join-Path $dir 'Dev [App]'
+    try {
+        $hook = Copy-HookInto $boyScout $repo
+        git -C $repo init --quiet
+        [void][IO.Directory]::CreateDirectory((Join-Path $repo 'src\main\java'))
+        foreach ($file in 'Commented.java', 'src\main\java\Other.java') {
+            [IO.File]::WriteAllText((Join-Path $repo $file), "// first();`n// second();`nclass Probe {}`n")
+        }
+        # Started from the folder above: Windows PowerShell 5.1's Start-Process cannot launch from a bracketed location.
+        Push-Location -LiteralPath $dir
+        try {
+            $first = Invoke-BoyScoutHook $hook '{"hook_event_name":"Stop"}'
+            $second = Invoke-BoyScoutHook $hook '{"hook_event_name":"Stop"}'
+        } finally { Pop-Location }
+        Assert ($first.Exit -eq 0 -and $first.Out -match 'commented-out code block') "the first Stop reported no candidate: exit $($first.Exit), stdout '$($first.Out)', stderr '$($first.Err)'"
+        Assert ($second.Exit -eq 0 -and [string]::IsNullOrWhiteSpace($second.Out)) "the second Stop repeated an unchanged finding set: '$($second.Out)'"
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# A subfolder install (framework in app\ below the git root) keeps its state and queue in its own .claude\.state
+# and scans only its own folder; writer and reader agree on the queue path. The outer root's .claude\.state is
+# unignored, so a write there leaves the tree dirty and the next installer update refuses it.
+It 'boy-scout in a subfolder install keeps state and queue in the install and scans only its folder' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('boysub-' + [guid]::NewGuid().ToString('N'))
+    $outer = Join-Path $dir 'outer'
+    $app = Join-Path $outer 'app'
+    try {
+        $hook = Copy-HookInto $boyScout $app
+        git -C $outer init --quiet
+        foreach ($file in 'app\src\main\java\Commented.java', 'other\src\main\java\Other.java') {
+            $path = Join-Path $outer $file
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+            [IO.File]::WriteAllText($path, "// first();`n// second();`nclass Probe {}`n")
+        }
+        Push-Location -LiteralPath $dir
+        try {
+            $scan = Invoke-BoyScoutHook $hook '{}' 'scan'
+            $status = @(git -C $outer status --porcelain --untracked-files=all)
+            $deliver = Invoke-BoyScoutHook $hook '{}' 'deliver'
+        } finally { Pop-Location }
+        Assert ($scan.Exit -eq 0 -and $scan.Out -match 'commented-out code block') "the scan reported no candidate: exit $($scan.Exit), stdout '$($scan.Out)', stderr '$($scan.Err)'"
+        Assert (-not (Test-Path -LiteralPath (Join-Path $outer '.claude'))) "state was written at the outer repository root: $(@($status | Where-Object { $_ -match '\.claude/' }) -join '; ')"
+        Assert (Test-Path -LiteralPath (Join-Path $app '.claude\.state\last-boy-scout-hash')) 'the dedup record is not in the install''s .claude\.state'
+        Assert ($scan.Out -notmatch '(?i)other') "the scan reached another team's folder: '$($scan.Out)'"
+        Assert ($deliver.Exit -eq 0 -and $deliver.Out -match 'commented-out code block') "deliver did not find the queue the scan wrote: exit $($deliver.Exit), stdout '$($deliver.Out)'"
+        Assert (-not (Test-Path -LiteralPath (Join-Path $app '.claude\.state\boy-scout-queue'))) 'deliver did not consume the queue'
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 if (-not (Test-Path -LiteralPath $boyScout) -or -not ((Get-Content -Raw -LiteralPath $boyScout) -match 'read-style Spring Data query')) {
     Skip 'boy-scout Spring Data evidence gate' 'distribution does not carry the Java boy-scout heuristic'
 } else {
@@ -147,7 +200,7 @@ foreach ($case in $securityCases) {
             $suffix = if ($case.Eof) { '' } else { "`n" }
             [IO.File]::WriteAllText($securityPath, ($securityHeader + $case.Rows + $suffix), [Text.UTF8Encoding]::new($false))
             $bytes = [IO.File]::ReadAllBytes($securityPath)
-            $result = Invoke-Hook $sessionStart '{"hook_event_name":"SessionStart"}'
+            $result = Invoke-Hook (Copy-HookInto $sessionStart $dir) '{"hook_event_name":"SessionStart"}'
             if ($case.Eof) { Assert ($bytes.Length -gt 0 -and $bytes[-1] -eq 124) 'overdue fixture did not end exactly at byte 0x7C' }
             Assert ($result.Exit -eq 0) "session-start exited $($result.Exit)"
             Assert ([string]::IsNullOrWhiteSpace($result.Err)) "stderr not clean: '$($result.Err)'"
@@ -157,6 +210,32 @@ foreach ($case in $securityCases) {
             if ($case.Line) { Assert ($lines[0] -eq $case.Line) "security class/text drift: $($lines[0])" }
         } finally { Pop-Location; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
     }
+}
+
+# Under ar-SA the calendar is Umm al-Qura, where 2026 is 1448, so a "today" formatted in it sorts before every
+# Gregorian due date. The hook runs inside a wrapper that sets ar-SA first; exit 3 means the culture did not take.
+It 'session-start under ar-SA (Umm al-Qura calendar) still reports an overdue finding on both surfaces' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('ssfix-ar-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    try {
+        [IO.File]::WriteAllText((Join-Path $dir 'SECURITY_FINDINGS.md'), ($securityHeader + "`n| SF-1 | High | Open | 2000-01-01 | 2000-01-02 | x |`n"), [Text.UTF8Encoding]::new($false))
+        $hook = Copy-HookInto $sessionStart $dir
+        $wrapper = Join-Path $dir 'ar-sa.ps1'
+        $text = "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('ar-SA')`n" +
+            "if ([Globalization.CultureInfo]::CurrentCulture.Calendar -is [Globalization.GregorianCalendar]) { exit 3 }`n& '" + $hook.Replace("'", "''") + "'`nexit `$LASTEXITCODE`n"
+        [IO.File]::WriteAllText($wrapper, $text, (New-Object System.Text.UTF8Encoding($true)))
+        $claude = Invoke-Hook $wrapper '{"hook_event_name":"SessionStart"}'
+        Assert ($claude.Exit -ne 3) 'ar-SA did not take in the hook''s process (its calendar is Gregorian), so nothing was examined'
+        Assert ($claude.Exit -eq 0) "session-start exited $($claude.Exit): $($claude.Err)"
+        $lines = @(($claude.Out -split "`n") | Where-Object { $_ -match '^- (?:🔴 )?\*\*Security:\*\*' })
+        Assert ($lines.Count -eq 1 -and $lines[0] -eq $securityOverdueLine) "ar-SA, Claude: expected the overdue line, got: $($lines -join ' | ')"
+        $copilot = Invoke-Hook $wrapper '{"timestamp":1}'
+        Assert ($copilot.Exit -eq 0) "Copilot: session-start exited $($copilot.Exit): $($copilot.Err)"
+        $json = $copilot.Out | ConvertFrom-Json
+        foreach ($context in $json.additionalContext, $json.hookSpecificOutput.additionalContext) {
+            Assert ("$context".Contains($securityOverdueLine)) 'ar-SA, Copilot: an additionalContext shape lacks the overdue line'
+        }
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 exit (Write-TestSummary 'PowerShellSemantics.Tests')

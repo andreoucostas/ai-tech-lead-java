@@ -63,11 +63,127 @@ It 'route-prompt.ps1 Copilot event -> plan gate included for feature intent' {
     Assert ($o.additionalContext -match 'Plan gate') 'plan gate missing'
 }
 
+It 'route-prompt.ps1 both surfaces -> plan gate asks first with the tech-lead list and evidence-tagged assumptions' {
+    $c = Invoke-Hook $rpPs (New-CopilotPrompt 'implement a new export button')
+    $o = $c.Out | ConvertFrom-Json
+    Assert ($o.additionalContext -match 'ASK FIRST' -and $o.additionalContext -match 'at most five' -and $o.additionalContext -match 'marked unverified') 'Copilot plan gate lacks ask-first, the cap or the evidence tag'
+    $k = Invoke-Hook $rpPs (New-ClaudePrompt 'implement a new export button')
+    Assert ($k.Out -match 'ASK FIRST' -and $k.Out -match 'at most five' -and $k.Out -match 'marked unverified') 'Claude plan gate lacks ask-first, the cap or the evidence tag'
+}
+
 # --- Security overlay reaches the Copilot shape ---
 It 'route-prompt.ps1 Copilot event -> security overlay for payment prompt' {
     $r = Invoke-Hook $rpPs (New-CopilotPrompt 'implement payment processing')
     $o = $r.Out | ConvertFrom-Json
     Assert ($o.additionalContext -match 'Security-sensitive surface detected') 'security overlay missing'
+}
+
+# --- The security pass is the skill, which captures the scope bundle; the auditor refuses a bare diff request ---
+It 'route-prompt.ps1 and the carrier -> security pass names the security-gate skill and offers the auditor only as what it runs' {
+    $r = Invoke-Hook $rpPs (New-ClaudePrompt 'implement payment processing')
+    $item = @($r.Out -split "`n" | Where-Object { $_ -match '^1\. Run this repository' })
+    Assert ($item.Count -eq 1) "expected one overlay item 1, found $($item.Count)"
+    Assert ($item[0] -match 'security-gate skill' -and $item[0] -match 'not the CLI''s built-in security agent') 'overlay item 1 lost the skill name or the Copilot CLI clause'
+    Assert ($item[0] -match 'refuses a bare diff request' -and $item[0] -notmatch 'cannot examine a raw diff') 'overlay item 1 overclaims or omits what the auditor does with a bare diff'
+    Assert ($item[0] -match 'runs the security-auditor' -and $item[0] -notmatch '\bor (its|the) `?security-auditor') 'overlay item 1 offers the auditor as an alternative to the skill'
+    $carrier = [IO.File]::ReadAllText((Join-Path $hooks '..\..\.github\instructions\framework-rules.instructions.md'))
+    $pass = @($carrier -split "`n" | Where-Object { $_ -match '^\*\*Security-sensitive surfaces always get a security pass' })
+    Assert ($pass.Count -eq 1) "expected one carrier security-pass paragraph, found $($pass.Count)"
+    Assert ($pass[0] -match '`security-gate` skill' -and $pass[0] -match 'not the CLI''s built-in security agent') 'carrier security pass lost the skill name or the Copilot CLI clause'
+    Assert ($pass[0] -match 'refuses a bare diff request' -and $pass[0] -notmatch 'cannot examine a raw diff') 'carrier security pass overclaims or omits what the auditor does with a bare diff'
+    Assert ($pass[0] -match 'runs `security-auditor`' -and $pass[0] -notmatch '\bor (its|the) `?security-auditor') 'carrier security pass offers the auditor as an alternative to the skill'
+}
+
+# --- A background-task notification re-fires UserPromptSubmit with the notification as the prompt (Claude Code 2.1.300) ---
+It 'route-prompt.ps1 Claude background-task notification -> no rails, no routing; a real prompt that mentions the tag still routes' {
+    $note = "<task-notification>`n<task-id>by1n9tdjr</task-id>`n<status>completed</status>`n<summary>Background command `"Fix the failing payment build`" completed (exit code 0)</summary>`n</task-notification>"
+    foreach ($p in $note, " `n$note", ($note + "`n")) {
+        $r = Invoke-Hook $rpPs (New-ClaudePrompt $p)
+        Assert ($r.Exit -eq 0 -and [string]::IsNullOrWhiteSpace($r.Out)) "a task notification must be a no-op, got exit $($r.Exit) output: $($r.Out)"
+    }
+    $real = Invoke-Hook $rpPs (New-ClaudePrompt 'implement a parser for the <task-notification> wrapper')
+    Assert ($real.Exit -eq 0 -and $real.Out -match '## Routed intent: `feature`') 'a developer prompt that mentions the tag stopped routing'
+    $typed = Invoke-Hook $rpPs (New-ClaudePrompt ($note + "`nimplement a new export button"))
+    Assert ($typed.Exit -eq 0 -and $typed.Out -match '## Routed intent: `') 'a typed request pasted after a notification was swallowed'
+    $copilot = Invoke-Hook $rpPs (New-CopilotPrompt $note)
+    Assert ($copilot.Exit -eq 0 -and -not [string]::IsNullOrWhiteSpace($copilot.Out)) 'the Copilot shape must not take the Claude task-notification exit'
+    Assert (($copilot.Out | ConvertFrom-Json).additionalContext -match 'Routed intent: `fix`') 'Copilot shape: a keyword-bearing notification stopped routing'
+}
+
+# --- Authentication changes named by their mechanism or status code, never by "auth", still get the overlay ---
+It 'route-prompt.ps1 both surfaces -> security overlay for authentication changes that never say auth' {
+    $p = 'Only the shipping service may call the ship endpoint: make POST api/checkout/{orderId}/ship return 401 unless the X-Shipping-Key request header equals the configured Shipping:ApiKey value.'
+    $claude = Invoke-Hook $rpPs (New-ClaudePrompt $p)
+    Assert ($claude.Exit -eq 0) "Claude exit $($claude.Exit)"
+    Assert ($claude.Out -match 'Security-sensitive surface detected') 'Claude surface: no security overlay for an API-key check'
+    $copilot = Invoke-Hook $rpPs (New-CopilotPrompt $p)
+    Assert ($copilot.Exit -eq 0) "Copilot exit $($copilot.Exit)"
+    Assert (-not [string]::IsNullOrWhiteSpace($copilot.Out)) 'Copilot surface: no output for an API-key check'
+    Assert (($copilot.Out | ConvertFrom-Json).additionalContext -match 'Security-sensitive surface detected') 'Copilot surface: no security overlay for an API-key check'
+    # One prompt per keyword and per anchored half; each matches through that keyword alone.
+    foreach ($q in @(
+        'Make the orders endpoint require a valid API key',
+        'Return 403s to callers outside the partner list',
+        'Return FORBIDDEN when the caller is not the owner',
+        'Add an AccessControl attribute to the orders controller',
+        'Configure the JwtDecoder bean to validate the issuer and audience',
+        'Add OAuth2 for the partner app',
+        'Add OpenID Connect to the portal',
+        'Wire up OIDC with Entra ID',
+        'Add OidcUserService to SecurityConfig.java',
+        'Call http.oidcLogout in the filter chain',
+        'Add SSO for the admin pages',
+        'Add spring-security-saml2-service-provider to the partner portal',
+        'Verify the HMAC of incoming webhooks',
+        'Add RequireMfa to the admin policy',
+        'Set MfaEnabled for staff',
+        'Require 2FA for admins',
+        'Make TwoFactorEnabled required for admin users'
+    )) {
+        $r = Invoke-Hook $rpPs (New-ClaudePrompt $q)
+        Assert ($r.Exit -eq 0 -and $r.Out -match 'Security-sensitive surface detected') "no security overlay for: $q"
+    }
+    $plain = Invoke-Hook $rpPs (New-CopilotPrompt 'add a primary key to the orders table')
+    Assert (($plain.Out | ConvertFrom-Json).additionalContext -notmatch 'Security-sensitive surface detected') 'a primary-key change got the security overlay'
+    # Near misses: processor (sso), ItemFactory (mfa), AndroidClient (oidc), a commit hash (2fa) and an SDK version (403) must not fire.
+    $nearMiss = Invoke-Hook $rpPs (New-ClaudePrompt 'Rename OrderProcessor, ItemFactory and AndroidClient, revert commit 4c2fa91 and pin the Gradle plugin to 8.0.403')
+    Assert ($nearMiss.Exit -eq 0 -and $nearMiss.Out -notmatch 'Security-sensitive surface detected') 'a near miss got the security overlay'
+}
+
+# --- Keywords match whatever the culture: tr-TR lowers "I" to a dotless i (U+0131) ---
+It 'route-prompt.ps1 both surfaces under tr-TR -> uppercase-I keywords still route and get the security overlay' {
+    # The hook runs inside a wrapper that sets tr-TR first; exit 3 means the culture did not take, so nothing was examined.
+    $wrapper = Join-Path ([IO.Path]::GetTempPath()) ('route-prompt-tr-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $text = "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('tr-TR')`n" +
+        "if ([int][char]'I'.ToLower() -ne 0x131) { exit 3 }`n& '" + $rpPs.Replace("'", "''") + "'`nexit `$LASTEXITCODE`n"
+    [IO.File]::WriteAllText($wrapper, $text, (New-Object System.Text.UTF8Encoding($true)))
+    try {
+        foreach ($p in 'Add LOGIN throttling', 'Require an API key on the orders endpoint', 'Add OpenID Connect to the portal') {
+            $r = Invoke-Hook $wrapper (New-ClaudePrompt $p)
+            Assert ($r.Exit -eq 0 -and $r.Out -match 'Security-sensitive surface detected') "tr-TR, Claude: no security overlay (exit $($r.Exit)) for: $p"
+        }
+        $copilot = Invoke-Hook $wrapper (New-CopilotPrompt 'Add LOGIN throttling')
+        Assert ($copilot.Exit -eq 0 -and -not [string]::IsNullOrWhiteSpace($copilot.Out)) "tr-TR, Copilot: no output (exit $($copilot.Exit))"
+        Assert (($copilot.Out | ConvertFrom-Json).additionalContext -match 'Security-sensitive surface detected') 'tr-TR, Copilot: no security overlay for: Add LOGIN throttling'
+        $fix = Invoke-Hook $wrapper (New-ClaudePrompt 'FIX the date formatting')
+        Assert ($fix.Exit -eq 0 -and $fix.Out -match '## Routed intent: `fix`') "tr-TR, Claude: FIX did not route (exit $($fix.Exit))"
+    } finally { Remove-Item -LiteralPath $wrapper -Force -ErrorAction SilentlyContinue }
+}
+
+# --- The prompt arrives as the UTF-8 the agents send, whatever the console's input code page ---
+# A no-break space (UTF-8 C2 A0) is what a prompt pasted from a web page or a chat tool carries between words. Read
+# through [Console]::In it was decoded with the console's input code page: on 437 as a box-drawing character and
+# a-acute, on 1252 as A-circumflex and a no-break space. The accented letter touches the keyword, so `\bfix\b` found no
+# boundary and the prompt got no rails. The harness feeds UTF-8, so this is red on a console whose code page is not
+# 65001 and green on one that is.
+It 'route-prompt.ps1 both surfaces -> a keyword next to a no-break space still routes' {
+    $nbsp = [string][char]0xA0
+    $prompt = "please${nbsp}fix${nbsp}the date formatting"
+    $claude = Invoke-Hook $rpPs (New-ClaudePrompt $prompt)
+    Assert ($claude.Exit -eq 0 -and $claude.Out -match '## Routed intent: `fix`') "Claude: fix did not route (exit $($claude.Exit)): '$($claude.Out)'"
+    $copilot = Invoke-Hook $rpPs (New-CopilotPrompt $prompt)
+    Assert ($copilot.Exit -eq 0 -and -not [string]::IsNullOrWhiteSpace($copilot.Out)) "Copilot: no output (exit $($copilot.Exit))"
+    Assert (($copilot.Out | ConvertFrom-Json).additionalContext -match 'Routed intent: `fix`') 'Copilot: fix did not route'
 }
 
 # --- No-op cases stay no-op on both surfaces ---
@@ -105,6 +221,26 @@ It 'route-prompt.ps1 answer-only question -> no rails (both surfaces)' {
             Assert (-not (Test-Path -LiteralPath $queue)) 'queue was not deleted after the read'
             $second = Invoke-Hook (Join-Path $fixture.Hooks 'route-prompt.ps1') (New-CopilotPrompt 'why is the sky blue?')
             Assert ([string]::IsNullOrEmpty($second.Out)) 'queue was delivered more than once'
+        } finally { Remove-Item -LiteralPath $fixture.Dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'route-prompt.ps1 in a subfolder install delivers the install''s own queue, not the outer root''s' {
+        $fixture = New-RoutePromptFixture
+        $app = Join-Path $fixture.Dir 'outer\app'
+        $queue = Join-Path $app '.claude\.state\boy-scout-queue'
+        $outerQueue = Join-Path $fixture.Dir 'outer\.claude\.state\boy-scout-queue'
+        try {
+            $hook = Copy-HookInto $rpPs $app
+            git -C (Join-Path $fixture.Dir 'outer') init --quiet
+            foreach ($q in $queue, $outerQueue) { New-Item -ItemType Directory -Path (Split-Path -Parent $q) -Force | Out-Null }
+            [IO.File]::WriteAllText($queue, 'SUBFOLDER_OWN_QUEUE_SENTINEL')
+            [IO.File]::WriteAllText($outerQueue, 'SUBFOLDER_OUTER_QUEUE_SENTINEL')
+            $r = Invoke-Hook $hook (New-CopilotPrompt '/review')
+            Assert ($r.Exit -eq 0) "exit $($r.Exit): $($r.Err)"
+            $o = $r.Out | ConvertFrom-Json
+            Assert ($o.additionalContext -eq 'SUBFOLDER_OWN_QUEUE_SENTINEL') "expected the install's own queue, got '$($o.additionalContext)'"
+            Assert (-not (Test-Path -LiteralPath $queue)) 'the install''s queue was not consumed'
+            Assert (Test-Path -LiteralPath $outerQueue) 'the outer root''s queue was consumed'
         } finally { Remove-Item -LiteralPath $fixture.Dir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 

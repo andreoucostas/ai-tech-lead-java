@@ -1,6 +1,7 @@
 ---
-agent: agent
-description: Refactor code without changing behavior, using only repository-evidenced verification and reporting unavailable checks.
+name: refactor
+description: "Behavior-preserving refactor workflow: derive applicable verification from repository evidence, establish a green baseline, add characterization coverage where a harness exists, refactor incrementally, and report net LOC delta."
+argument-hint: "[target code and goal]"
 ---
 
 Read `AGENTS.md` and `.claude/commands/refactor.md` in this repository, then execute the refactor workflow defined there for the target below.
@@ -11,4 +12,4 @@ Do not change behavior. If an applicable test or other evidenced validation fail
 
 ## Target
 
-${input:target:Describe what to refactor — file, class, or area}
+The target is the text after `/refactor`, or the code the developer asked to refactor: a file, class, or area, and the goal. Use it wherever `.claude/commands/refactor.md` says `$ARGUMENTS`. If there is none, ask what to refactor.

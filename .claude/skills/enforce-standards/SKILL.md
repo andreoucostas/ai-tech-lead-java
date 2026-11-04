@@ -55,8 +55,9 @@ or static-analysis infrastructure because the Java delivery profile was selected
    and test invocations that exercise these settings (Maven's Checkstyle/PMD/SpotBugs checks bind to
    the `verify` phase and Gradle's to `check`, so the recorded command must reach that phase or task),
    and put those commands in the required build (`docs/ci-integration.md`). Do not infer a
-   reactor-wide `mvn verify` / root-project `gradle build`. Run the recorded command locally and show
-   the result.
+   reactor-wide `mvn verify` / root-project `gradle build` yourself; a recorded row, even one
+   recorded from a build file, is evidence and may be used. Run the recorded command locally and
+   show the result.
 5. **Don't weaken to go green** — a pre-existing warning wall is normal in brownfield: keep
    `-Werror`/`failOnWarning` scoped (e.g. per-module opt-in, or specific `-Xlint:<key>` categories
    first), record the remainder in `TECH_DEBT.md` (Category: Standards), and ratchet up.

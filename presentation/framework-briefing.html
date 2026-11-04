@@ -215,9 +215,9 @@
       <span class="kicker">The Non-Negotiables</span>
       <h2>Four pillars</h2>
       <div class="grid two">
-        <div class="card good"><h3>Verification</h3><p>Verify before you reference. No invented APIs, types, or packages — read the source or say "unverified."</p></div>
-        <div class="card good"><h3>Leanness</h3><p>No bloat, no premature abstraction, no future-proofing. Deletion is a contribution.</p></div>
-        <div class="card good"><h3>SOLID</h3><p>Mandatory principles — derive service boundaries from project evidence and correctness needs; report an unavailable direction check rather than inventing one.</p></div>
+        <div class="card good"><h3>Verification</h3><p>No invented APIs, types, or packages — read the source or mark it unverified. A new test is seen to fail before it is trusted; failures are fixed, never silenced.</p></div>
+        <div class="card good"><h3>Leanness</h3><p>Code goes where its responsibility lives. No abstraction for hypothetical variation, no helper without two call sites, no defensive code for impossible states.</p></div>
+        <div class="card good"><h3>SOLID</h3><p>One reason to change per class; polymorphism at a type switch's third arm, not before; derive service boundaries from project evidence and correctness needs, never for data carriers.</p></div>
         <div class="card good"><h3>Boy Scout Rule</h3><p>Leave every touched file cleaner — symmetric: add what's missing, remove dead weight.</p></div>
       </div>
     </div>
@@ -275,7 +275,7 @@
     </div>
     <aside class="notes">
       <p><b>Goal:</b> make the lead see themselves in it. The framework amplifies <i>them</i> — their standards, applied at machine scale and consistency.</p>
-      <p>"You own AGENTS.md" is the honest cost. It's small (a few hundred lines, budgeted) and the drift checks help keep it honest, but it is a living document.</p>
+      <p>"You own AGENTS.md" is the honest cost. It's small (under 16 KB, budgeted) and the drift checks help keep it honest, but it is a living document.</p>
       <p>Land the review-time point hard: less time on "you forgot a timeout on that call," more on "is this the right design."</p>
     </aside>
   </section>
@@ -290,7 +290,7 @@
           <h3 style="color:var(--accent2)">Easier</h3>
           <ul class="points">
             <li>Slash commands run the whole workflow — <code>/feature</code>, <code>/fix</code>, <code>/review</code>, <code>/design</code>.</li>
-            <li>Skills <b>auto-trigger</b> for common tasks (add endpoint, add entity, register service).</li>
+            <li>Skills <b>auto-trigger</b> for common tasks; <code>/bootstrap</code> drafts project skills for operations your code repeats.</li>
             <li>The AI already knows our <b>conventions and structure</b> — less prompting.</li>
             <li>Guardrails catch slips <b>before</b> code review, so PRs go smoother.</li>
           </ul>
@@ -338,7 +338,7 @@
       <span class="kicker">No Cloud Required</span>
       <h2>Built for our environment</h2>
       <div class="grid two">
-        <div class="card good"><h3>Repository-local controls</h3><p>The files work with <b>Bitbucket Data Center</b>. VS Code hooks are Preview and on by default, your organization can turn them off, and the full lifecycle is uncertified; each AI client's data boundary also applies.</p></div>
+        <div class="card good"><h3>Repository-local controls</h3><p>The files work with <b>Bitbucket Data Center</b>. VS Code hooks depend on the harness (Local: Preview and on by default; Copilot: both hook files run), your organization can turn them off, and the full lifecycle is uncertified; each AI client's data boundary also applies.</p></div>
         <div class="card good"><h3>CI on our terms</h3><p>Guardrails run in Bamboo / Jenkins on self-hosted Windows agents and report to PRs via Bitbucket Code Insights.</p></div>
         <div class="card good"><h3>Windows-first</h3><p>Supported execution is Windows-only: PowerShell 7 primary, native Windows PowerShell 5.1 fallback.</p></div>
         <div class="card good"><h3>Both build tools</h3><p>Maven and Gradle share doctrine; ArchUnit remains scaffoldable until wired into consumer CI.</p></div>

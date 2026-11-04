@@ -19,10 +19,10 @@ Before starting analysis:
 1. **Locate the Git root and bound application-marker discovery** — run all generated paths and commands relative to the repository root. For Java application markers, look no deeper than two project-container levels below it. Exclude `.git`, `node_modules`, `bower_components`, `vendor`, `bin`, `obj`, `dist`, `build`, `out`, `target`, `.gradle`, `.mvn`, `.idea`, and `coverage`. Markers found in excluded generated or dependency content never select a profile. This Java-only bootstrap does not run a warehouse classifier. Never require an aggregator POM or `settings.gradle` file merely because this distribution was selected.
 2. **Select the Java profile only from evidence.** Within that bounded, excluded application-marker scope, select it only when one or more `pom.xml`, `build.gradle`, or `build.gradle.kts` files exist. A `settings.gradle`/`settings.gradle.kts` file or an aggregator POM (`<packaging>pom</packaging>` with `<modules>`) alone is not Java application evidence: it is only a locator for modules. If the profile is absent, report that no applicable Java profile was found and **STOP**: do not dispatch passes, synthesize findings, populate artifacts, apply Java defaults, or regenerate derived files.
 3. **Profile-specific pre-flight.** After `pom.xml`/`build.gradle[.kts]` evidence selects the profile, use `settings.gradle[.kts]` and aggregator POMs only as locators and inspect module roots, the build tool and wrapper (`mvnw`/`mvnw.cmd`, `gradlew`/`gradlew.bat`, `.mvn/wrapper/maven-wrapper.properties`, `gradle/wrapper/gradle-wrapper.properties`), the Java release (`maven.compiler.release`, `<java.version>`, or a Gradle toolchain `languageVersion`/`sourceCompatibility`), the Spring Boot version where Spring Boot is evidenced (an `org.springframework.boot` parent, plugin, or BOM, `spring-boot-starter-*` dependencies, or a `@SpringBootApplication` class), the module list (`<modules>` / `settings.gradle` `include`), the version catalog (`gradle/libs.versions.toml`), and dependency management (BOMs, `<dependencyManagement>`, platforms). A non-Spring stack (for example Quarkus, Micronaut, Jakarta EE, Dropwizard, or plain Java) is mirrored as evidenced, never converted. Do not read `pom.xml`/`build.gradle[.kts]`, infer a Java or Spring Boot version, or invoke `mvn`/`gradle` (or a wrapper) unless the Java profile was selected.
-4. **Record executable commands from owned evidence.** Before discovery, require valid root `framework-ownership.json` and `framework-retirements.json`. Resolve every repository path cited directly or through a wrapper; normalize quoted paths, leading `./` or `.\`, and slash direction. A command whose resolved aggregate runner or direct leaf is `framework-owned/overwritten` or retired is framework evidence, not application-command evidence: do not run or record it; report framework checks separately. If an existing Verification Commands row names one, replace it as stale in this workflow (or flag `/rebootstrap` when encountered elsewhere). Inspect committed CI workflow/pipeline files, documented developer commands, checked-in scripts/Makefiles, and the selected profile's manifests/configuration. Record a row for each durable category: **build**, **test**, **format**, **lint**, **migration/deploy**, and **data-validation**. Each available row must give an exact root-relative command, its exact evidence path, and an execution policy; a manifest script may be recorded as its package-manager invocation. Mark migration/deploy `manual/CI-only` unless the exact invocation is evidenced as non-mutating validation/dry-run: inventory is not permission to mutate an environment. For a category with no applicable selected profile or no evidenced command, write `not available (no evidenced command)`. Never invent `mvn verify`, `gradle build`, `spotless:apply`, or any substitute command.
+4. **Record executable commands from owned evidence.** Before discovery, require valid root `framework-ownership.json` and `framework-retirements.json`. Resolve every repository path cited directly or through a wrapper; normalize quoted paths, leading `./` or `.\`, and slash direction. A command whose resolved aggregate runner or direct leaf is `framework-owned/overwritten` or retired is framework evidence, not application-command evidence: do not run or record it; report framework checks separately. If an existing Verification Commands row names one, replace it as stale in this workflow (or flag `/rebootstrap` when encountered elsewhere). Inspect committed CI workflow/pipeline files, documented developer commands, checked-in scripts/Makefiles, and the selected profile's manifests/configuration. Record a row for each durable category: **build**, **test**, **format**, **lint**, **migration/deploy**, and **data-validation**. Each available row must give an exact root-relative command, its exact evidence path, and an execution policy; a manifest script may be recorded as its package-manager invocation. A committed Java build file is evidence for **build** and **test** only, run at its build root: for Maven the top-level `pom.xml` whose `<modules>` reach the module (the reactor root), else the module's own `pom.xml`; for Gradle the directory holding `settings.gradle[.kts]`, else the `build.gradle[.kts]` directory. Maven: a `pom.xml` evidences `test-compile` for **build**, and `test` for **test** when that build has test sources (`src/test/java`, or a test source set the build declares) and declares a test dependency (JUnit, TestNG, or `spring-boot-starter-test`); run it through the wrapper committed at the build root (`./mvnw`, which resolves to `mvnw.cmd` in PowerShell), else `mvn`. Gradle: only when the Gradle wrapper (`gradlew`/`gradlew.bat` with `gradle/wrapper/gradle-wrapper.properties`) is committed at the build root, it evidences `./gradlew testClasses` for **build** and, under the same test-source condition, `./gradlew test` for **test**; a Gradle build without a committed wrapper evidences neither, because the Gradle version that would run is not evidenced. When the build root is not the repository root, keep the command root-relative: `-f <path>/pom.xml` for Maven, and for Gradle the wrapper's own path with `-p <path>`. Record the build file and the wrapper as the evidence. A `settings.gradle[.kts]` or aggregator POM with no module build file evidences neither, and **format**, **lint**, **migration/deploy** and **data-validation** still need explicit evidence: a Checkstyle, Spotless, or Flyway plugin in the build is not an evidenced command. Mark migration/deploy `manual/CI-only` unless the exact invocation is evidenced as non-mutating validation/dry-run: inventory is not permission to mutate an environment. For a category with no applicable selected profile or no evidenced command, write `not available (no evidenced command)`. Beyond that, never invent `mvn verify`, `gradle build`, `spotless:apply`, or any substitute command.
 5. **Check for existing configuration** — if `AGENTS.md` already has populated content (not just template defaults), back up the existing conventions section and merge findings rather than overwriting. Never touch `LEARNINGS.md` — it is append-only.
 6. **Scale only the selected profile.** If the Java profile has more than 30 modules (Maven modules or Gradle projects), focus on the most actively changed modules. Note what was analysed and skipped. If substantial TypeScript/Angular (or other non-Java) source is present, flag a mixed stack and recommend path-scoped instructions in `.github/instructions/<stack>.instructions.md` with `applyTo:` frontmatter; do not analyse it through this distribution.
-7. **Establish ownership and dismissal boundaries.** Read root `framework-ownership.json` and require a valid `paths` inventory. Exclude every `framework-owned/overwritten` path from shared A8's evidence corpus; a `mixed` path may support a finding only when the cited evidence is consumer-authored and corroborated outside framework-owned paths. If `TECH_DEBT.md` already contains `## Dismissed proposals`, freeze those rows before analysis so generation cannot overwrite or re-propose them.
+7. **Establish ownership and dismissal boundaries.** Read root `framework-ownership.json` and require a valid `paths` inventory. Exclude every `framework-owned/overwritten` path, and every path root `framework-retirements.json` lists, from shared A8's evidence corpus: a retained retired framework file is stale framework content, not consumer evidence. A `mixed` path may support a finding only when the cited evidence is consumer-authored and corroborated outside framework-owned paths. If `TECH_DEBT.md` already contains `## Dismissed proposals`, freeze those rows before analysis so generation cannot overwrite or re-propose them.
 
 ---
 
@@ -35,17 +35,23 @@ Task(subagent_type="bootstrap-pass", description="Bootstrap Java pass A1", promp
 Task(subagent_type="bootstrap-pass", description="Bootstrap shared repository knowledge discovery", prompt="Run shared pass A8.")
 ```
 
+**Worker model.** When this session runs a Claude model other than Sonnet (Opus or Haiku, say), pass Sonnet as each
+worker call's model: `sonnet` in Claude Code, and in Copilot CLI the newest `claude-sonnet-*` id its `task` tool lists.
+On any other session model pass none, so the worker runs on the session's own. `bootstrap-pass` names no model of its
+own: Copilot CLI refuses a Claude Code alias there and the worker never starts. This saves cost only: Phase 2a rechecks
+the evidence behind every high-stakes finding either way.
+
 When native delegation is available, send all applicable worker calls in one message and wait for all to return. In the sequential fallback, complete each selected finite pass before the next. Dispatch `shared A8` exactly once.
 
 Each subagent returns structured findings; you do **not** redo the analysis. Just collect the selected-profile results — they feed Phase 2. Findings follow `.claude/agents/bootstrap-pass.md`'s Output format, each naming its own evidence and kind for 3f; a host without that agent, and the sequential fallback, read that file and use the same format.
 
-The pass definitions below are the source of truth the subagents read. Do not duplicate the pass logic inline; the subagents read this file directly. A1–A7 apply only to the Java profile; A8 is shared.
+The pass definitions below are the source of truth the subagents read. Do not duplicate the pass logic inline; the subagents read this file's Pre-flight checks and their own pass section. A1–A7 apply only to the Java profile; A8 is shared.
 
 ### A1: Build & Module Architecture
 - Module layout — Maven reactor / Gradle multi-project structure (parent POM, `buildSrc`/convention plugins); count, types, responsibilities
 - Layering — web/API/domain/application/infrastructure/shared packages or modules; package-by-feature vs package-by-layer
 - Dependency direction — inward-only correctness, between modules and between packages
-- Entry points — application main class (for example a `@SpringBootApplication` class), controllers, scheduled and message-listener components, filter chain
+- Entry points — application main class (for example a `@SpringBootApplication` class), controllers — Spring MVC (`@RestController`/`@Controller`) versus WebFlux (annotated controllers returning `Mono`/`Flux`, or functional `RouterFunction` routes) — scheduled work (`@Scheduled`, Quartz `Job` beans, Spring Batch jobs) and message-listener components (`@KafkaListener`, `@RabbitListener`, `@JmsListener`), filter chain
 - Configuration — `application*.yml`/`application*.properties`, profile/environment splits
 
 ### A2: Domain & Data Access
@@ -89,7 +95,7 @@ The pass definitions below are the source of truth the subagents read. Do not du
 - Concurrency hygiene — fire-and-forget async work, `@Async` without an evidenced executor, blocking calls inside reactive pipelines, swallowed `InterruptedException`, missing timeouts on outbound calls
 - Null handling — `Optional` usage (unchecked `Optional.get()`), nullness annotations where evidenced, consistency
 - Exception handling patterns
-- Logging — parameterized/structured (SLF4J `{}` placeholders, MDC), levels, sensitive data
+- Logging — parameterized/structured (SLF4J `{}` placeholders, MDC), levels, sensitive data; OpenTelemetry or Micrometer tracing, metrics or log export (the OpenTelemetry Java agent or SDK, `micrometer-tracing`, `management.otlp.*` properties) beside the SLF4J backend
 - Static analysis and compiler settings — javac `-Xlint`/`-Werror`, Checkstyle/PMD/SpotBugs/Error Prone/Spotless configuration, only where evidenced
 - Dependencies — outdated/deprecated/redundant; dependency management (BOMs, `<dependencyManagement>`, `gradle/libs.versions.toml`)
 - Java version currency (and Spring Boot, where evidenced)
@@ -112,9 +118,9 @@ If signals found, identify and report:
 
 Discover grounded repository knowledge, not only recurring recipes. First inventory accessible first-party tracked source, configuration, migrations, orchestration, tests, and authoritative project documentation across the repository. Classify generated, vendored, framework-owned, inaccessible, and external material. A profile label is neither an inventory boundary nor permission to cross an access boundary. Consider local untracked source only with explicit uncommitted provenance. Never capture secrets.
 
-Select finite semantic slices from entrypoints, dependencies, callers/callees, tests, configuration, producers/consumers, and exceptions. Quiet, atypical, unique, helper-derived, and conflicting-scope evidence qualifies; recurrence and naming are leads, not gates. One decisive implementation can support a scoped fact; repeated implementations or usage do not prove intended policy or correctness. Existing generated knowledge may guide source reads but is not independent corroboration. Read at most 40 distinct content files and follow at most two additional dependency hops per selected seed. Inventory does not consume the content-read budget. Track visited sources, stop cycles, record actual reads, and leave inaccessible or unresolved dependencies unresolved with the next useful source.
+Select finite semantic slices from entrypoints, dependencies, callers/callees, tests, configuration, producers/consumers, and exceptions. Quiet, atypical, unique, helper-derived, and conflicting-scope evidence qualifies; recurrence and naming are leads, not gates. Recurrence gates one output only: a project skill (3a-bis) needs three or more distinct consumer-authored instances of the operation. One decisive implementation can support a scoped fact; repeated implementations or usage do not prove intended policy or correctness. Within the read budget, return every operation with three or more distinct consumer-authored instances as an evidenced operation, listing every instance path read or grepped, even when it looks routine, uniform, or already behind a shared seam; eligibility, debt routing, and the Conventions-line alternative are 3a-bis's decisions, not this pass's. Existing generated knowledge may guide source reads but is not independent corroboration. Read at most 40 distinct content files and follow at most two additional dependency hops per selected seed. Inventory does not consume the content-read budget. Track visited sources, stop cycles, record actual reads, and leave inaccessible or unresolved dependencies unresolved with the next useful source.
 
-Return only grounded discovery findings to the parent; this pass is read-only. Do not run provider trials or spend provider credits to validate discovery. Each finding states the actual scoped claim or ordered evidenced operation steps, with unresolved portions explicit, plus applicability and non-applicability, repository-relative paths and symbols, revision when available, counterevidence and exceptions, dependency sources, status (`observed`, `declared`, `inferred`, or `unresolved`), a meaningful recheck, and coverage as inventory-only, semantically inspected, excluded, or inaccessible. A batch may present three to five findings, but that is never an eligibility or completeness cap. Budget exhaustion is a partial result with a bounded continuation, never "nothing found" or exhaustive coverage.
+Return only grounded discovery findings to the parent; this pass is read-only. Do not run provider trials or spend provider credits to validate discovery. Each finding states the actual scoped claim or ordered evidenced operation steps, with unresolved portions explicit, plus applicability and non-applicability, repository-relative paths and symbols, revision when available, counterevidence and exceptions, dependency sources, status (`observed`, `declared`, `inferred`, or `unresolved`), a meaningful recheck, and coverage as inventory-only, semantically inspected, excluded, or inaccessible. An operation finding also lists every distinct consumer-authored instance path seen, the non-obvious repository-specific step, and where instances diverge. A batch may present three to five findings, but that is never an eligibility or completeness cap. Budget exhaustion is a partial result with a bounded continuation, never "nothing found" or exhaustive coverage.
 
 Read `LEARNINGS.md` before proposing an operation and preserve a matching `## Declined recipe:` unless changed evidence is named. The worker does not write a wiki entry, skill, map, convention, ADR, debt item, or other artifact; the parent performs the limited draft capture in Phase 3a-bis.
 
@@ -132,11 +138,24 @@ For each item: current pattern → target pattern → brief rationale.
 
 ---
 
+## Phase 2a — Recheck high-stakes findings
+
+The pass reports are your only view of the code, and a worker can misread it. Before Phase 2b, reread
+the evidence each of these findings cites: every Tier-1 architectural risk, every A7
+financial-domain finding, and every finding you will propose as a hazard in 3d-bis. Read the cited
+lines yourself; do not dispatch a worker. Keep a finding its evidence shows, and carry the exact
+`path:line` range you reread into its Phase 2b or 3d-bis question and, for a hazard, its Hazard cell.
+Drop a finding its evidence contradicts or does not show, and list it in Phase 4 with the reason.
+This recheck establishes what the code shows, not whether the risk matters in this system: it never
+sets or upgrades a hazard's status, which only the developer's answer does. Recheck no other findings.
+
+---
+
 ## Phase 2b — Clarify before writing
 
 **If this `/bootstrap` is being invoked from within `/adopt`:** treat only questions explicitly resolved in `/adopt` phases 1–6 as already answered; do not repeat them. Ask any remaining Phase 2b questions surfaced by the code analysis below. Under headless `/adopt` (the `--headless` directive propagated into this Phase-7 `/bootstrap`), do not pause: apply the Skip signal to every remaining question, add `<!-- INFERRED -->` only for genuinely contradictory code signals, and surface those decisions on adopt's Phase-8 checklist.
 
-Before generating any artifact, ask the developer a small number of targeted questions — **only where human judgment materially changes the output and the code alone cannot resolve it.** Collect all questions into a **single message** (never drip one at a time). Limit to ≤5 questions.
+Before generating any artifact, ask the developer a small number of targeted questions — **only where human judgment materially changes the output and the code alone cannot resolve it.** Ask at most 5, all at this one pause and each as its own question — never merge several into one. With a question tool, give each question its own entry, as many per call as the tool accepts, and make the next call straight away; without one, number them in a single message.
 
 **Ask about:**
 1. **Convention contradictions** — if two conflicting patterns exist for the same area (e.g. explicit `@Bean` registration in some files, stereotype component scanning in others): *"Your codebase uses both [A] (e.g. an explicit `@Bean` method in `file`) and [B] (e.g. a `@Service` class found by component scanning in `file`) for service registration. Which is the intended convention?"* Frame as a plain engineering question about the codebase, never about which AGENTS.md section to use.
@@ -163,18 +182,15 @@ Code establishes implemented surfaces, not product intent or actual user behavio
 - **Repository Structure**: actual selected-profile layout with dependency diagram.
 - **Conventions**: the rules this codebase actually follows (or should follow), with rationale. Use only the selected profile's relevant checklist: Java (Architecture, Naming, Dependency Injection, Data Access, API Design, Concurrency, Null Handling, Logging, Testing). Record observed reality; never name a technology an analysis pass did not evidence. End the Testing subsection with a one-line target test shape. **Delete the `BOOTSTRAP_PENDING` HTML comment and the "_Not yet populated_" placeholder line** when this section is filled in.
 - **Architecture Decisions**: index every significant decision found (intentional or accidental) as a one-line entry here; write the full Decision → Context → Consequences → Review notes to `docs/architecture-decisions.md` (create it if missing). Keeping detail out of AGENTS.md holds it within the token budget — it loads on nearly every turn.
-- **Common Tasks**: do NOT write recipes inline in AGENTS.md. The framework-shipped skills are an applicability-gated delivery-profile superset: keep them byte-stable even when their technology or recipe is absent. Do not delete, rewrite, move, or replace a shipped skill merely because it does not apply. Requested A8 discovery may create only the new review drafts defined in 3a-bis; it never changes an existing project skill or its ownership. Update the Common Tasks bullet list in AGENTS.md to advertise only skills applicable to the selected profile and evidenced constructs — one terse line per skill, no USE-FOR/DO-NOT-USE-FOR trigger blocks. Dormant shipped skills remain installed and rely on their applicability gates.
-
-  **Persistence check:** if the selected Java profile's data access is not JPA (Spring Data JPA or Hibernate), leave shipped `add-entity` unchanged. A grounded repeatable operation may become a new reviewed draft only under 3a-bis; it does not authorize a competing framework operation. Absence is handled by applicability, not file deletion. `.claude/disabled-skills/` is only for an explicit maintainer decision recorded by `/rebootstrap`, never automatic profile selection.
+- **Common Tasks**: do NOT write recipes inline in AGENTS.md. The framework-shipped skills are an applicability-gated delivery-profile superset: keep them byte-stable even when their technology or recipe is absent. Do not delete, rewrite, move, or replace a shipped skill merely because it does not apply. Requested A8 discovery may create only the new review drafts defined in 3a-bis; it never changes an existing project skill or its ownership. The framework ships no recipe for adding an endpoint, entity, or service: a recipe for an operation this repository repeats is a project skill drafted under 3a-bis. Never append repository-specific evidence to a framework-shipped skill. Update the Common Tasks bullet list in AGENTS.md to advertise only skills applicable to the selected profile and evidenced constructs — one terse line per skill, no USE-FOR/DO-NOT-USE-FOR trigger blocks. Dormant shipped skills remain installed and rely on their applicability gates. Absence is handled by applicability, not file deletion. `.claude/disabled-skills/` is only for an explicit maintainer decision recorded by `/rebootstrap`, never automatic profile selection.
 
   **A8 discovery boundary:** the worker reports scoped repository knowledge only; the parent applies 3a-bis. Discovery output is not team policy, executable instruction, independent proof, or permission for wider reads or writes.
 
-  **Exemplar grounding (instance-shaped skills):** For the existing instance-shaped operations `add-endpoint`, `add-entity`, and `register-service`, confirm a real instance exists (Verification Rule #1 — Read/Grep confirms the path). If it passes the quality cross-check (not flagged as debt), record the path in the applicable Common Tasks entry: *"For a concrete current instance in this repo, see `<path>` — reproduce its **conventions and structure**, not its contents; AGENTS.md > Conventions wins on any conflict."* Never append repository-specific evidence to a framework-shipped skill. Exempt process skills (`add-tests`, `create-adr`, `dependency-audit`, `perf`, `enforce-architecture`) — they are not instance-shaped "add an X" recipes.
   **Command inventory:** add a concise `### Verification Commands` table to `AGENTS.md > Conventions` with columns for category, exact command, exact evidence path, and execution policy, using the fixed categories **build**, **test**, **format**, **lint**, **migration/deploy**, and **data-validation**. Mark migration/deploy `manual/CI-only` unless the exact invocation is evidenced as non-mutating validation/dry-run; it may be run otherwise only with explicit developer authorization against a known target. For every category with no applicable selected profile or no evidenced command, write `not available (no evidenced command)`. This is an inventory, not a recommendation or permission to install or run a tool.
 
 The Agentic Workflow now lives in `.github/instructions/framework-rules.instructions.md`; do not edit that framework-owned file. Leave `CLAUDE.md` exactly as-is: the stub importing `AGENTS.md` and `.github/instructions/framework-rules.instructions.md`, with no project content. Never touch `LEARNINGS.md` — it is append-only.
 
-**Token budget**: `AGENTS.md` loads on nearly every agent turn and anchors the prompt cache — keep it ≤ ~400 lines. Put verbose detail (long ADRs, exhaustive structure dumps) in on-demand files (`docs/`, skills); keep AGENTS.md to the high-frequency rules. `scripts/docs-sync-check.*` warns past the budget.
+**Token budget**: `AGENTS.md` loads on nearly every agent turn and anchors the prompt cache. Keep the sections you write (Codebase Context, Repository Structure, Conventions and the Architecture Decisions index) under about 6 KB together and the whole file under 16 KB; `scripts/docs-sync-check.*` warns past 16 KB. Codebase Context: at most six lines. Repository Structure: directories or projects with their roles, entry points, and where each kind of change goes, never one line per file; a dependency diagram only between layers or projects, at most ten lines. Per-object detail belongs in on-demand files (`docs/architecture-decisions.md` for decisions, `docs/wiki/` entries for scoped facts) or stays in the code. Conventions: one bullet per rule with its reason and one evidence path, without restating the framework rules; keep the Verification Commands table whole.
 
 ### 3a-bis: Capture repository knowledge as review drafts
 
@@ -193,24 +209,45 @@ owner-routed change, but do not alter it.
   confidence (`observed`, `declared`, `inferred`, or `unresolved`), counterevidence/exceptions,
   dependencies/unresolved sources, a meaningful recheck, and body fields for `**Provenance:**`
   plus `**Draft status:** draft pending PR review; not team-approved policy`.
-- An evidenced operation matching `add-endpoint`, `add-entity`, or `register-service`
-  becomes only its new absent consumer-owned `references/project-pattern.md`, using the same
-  scoped evidence, counterevidence, unresolved, provenance, draft-status, and semantic-refresh
-  envelope. Never create a competing skill, edit the framework `SKILL.md`, overwrite an existing
-  reference, or change owner content automatically.
-- An evidenced repeatable operation with grounded steps, integration points, and verification
-  becomes a new consumer-owned `.claude/skills/<slug>/SKILL.md` draft only when both the skill and
-  its focused-reference paths are absent. Create both files, never one without the other. The skill
+- An operation becomes a new consumer-owned `.claude/skills/<slug>/SKILL.md` draft only when it
+  recurs: three or more distinct consumer-authored instances share its ordered steps and files,
+  counted as whole constellations rather than file names, and at least one step is non-obvious and
+  specific to this repository. Repetition a framework or generator dictates does not qualify, and
+  generated, vendored, framework-owned, or retired framework files are not instances. When the
+  non-obvious step fits one `AGENTS.md > Conventions` line, write that line instead of a skill. An
+  operation Phase 2 flags as an anti-pattern or debt goes to `TECH_DEBT.md`, never into a skill;
+  instances that diverge without an evidenced reason leave that step unresolved in the draft.
+  Write at most three skill drafts per run and list any further qualifying operation in the
+  Phase 4 report. Write a draft only when both the skill and its focused-reference paths are
+  absent, and never under a slug root `framework-retirements.json` retires or a `LEARNINGS.md`
+  `## Disabled framework skill:` heading names; name it in this repository's vocabulary. Create
+  both files, never one without the other. The focused reference lists every instance path and
+  names the cleanest as the exemplar. The skill
   body contains an explicit relative Markdown link to every focused reference; a sibling file's
   existence is not a link. Do not also create a wiki draft that duplicates the operation; wiki
   drafts hold independently scoped facts, constraints, gotchas, or failed approaches. Its
   frontmatter contains `name`, a trigger-rich `description`, and
-  `origin: discovered` so existing lifecycle handling can find it. Its loaded body identifies candidate
+  `origin: discovered` so existing lifecycle handling can find it; the `description` begins
+  `DRAFT, pending PR review:`. Write the `description`
+  as a folded `>` block or a double-quoted string, never a plain line: the colon after `review`
+  makes a plain line invalid YAML, and Copilot CLI then refuses to load the skill. Keep it at
+  most 1,024 characters, and make `name` lowercase letters, digits, and hyphens, at most 64,
+  equal to the folder name. Its loaded body identifies candidate
   status, scope, underlying evidence, counterevidence, unresolved steps, body provenance, and
   draft-pending-review state and records the semantic refresh trigger and actual result in the
-  skill body or linked reference. It remains
-  immediately discoverable but never self-corroborates, approves itself, or authorizes broader
-  reads/writes; do not advertise or activate it as an approved Common Task before review.
+  skill body or linked reference. The body states that the operation is derived from the current
+  first-party instances, that the draft is a lead and not authority, and that
+  `AGENTS.md > Conventions` wins on any conflict. Its first step checks whether an existing file
+  already owns the requested responsibility. It ends with an `## After review` paragraph naming
+  the one Common Tasks line to add to `AGENTS.md` and the draft wording to delete once the team
+  approves it. It remains immediately discoverable but never self-corroborates, approves itself,
+  or authorizes broader reads/writes; do not advertise or activate it as an approved Common Task
+  before review.
+- A consumer-owned `.claude/skills/<slug>/references/project-pattern.md` whose folder has no
+  `SKILL.md` was left by a framework skill that no longer ships. Read it as a lead for that
+  operation, never as corroboration: a qualifying operation gets its draft under a new slug as
+  above, and that draft's focused reference may cite the leftover file. Never overwrite, move, or
+  delete the leftover file; list it in the Phase 4 report.
 - Conventions, ADRs, hazards, security findings, and debt use their current triage owners and
   retain their existing confirmation requirements.
 - When exploration is incomplete, replace only the pending `FRAMEWORK-CONTEXT.md > Repository
@@ -309,21 +346,23 @@ Do **not** edit any other section of FRAMEWORK-CONTEXT.md here — `Known Hazard
 
 ### 3d-bis: Confirm and write FRAMEWORK-CONTEXT.md > Known Hazard Areas
 
-From the Phase-2 **Tier-1 architectural risks** (and any domain-invariant / security findings — e.g. the A7 check-then-act / idempotency gaps), identify up to ~12 candidate hazard areas. **Before writing anything to FRAMEWORK-CONTEXT.md**, ask the developer to confirm each one — in a **single message** (not dripped):
+From the Phase-2 **Tier-1 architectural risks** (and any domain-invariant / security findings — e.g. the A7 check-then-act / idempotency gaps), identify up to ~12 candidate hazard areas. **Before writing anything to FRAMEWORK-CONTEXT.md**, ask the developer to confirm each one at this one pause, **one question per hazard** — never several hazards in one question:
 
 For each candidate, ask a plain, answerable engineering question:
 > "I found a potential hazard in [Area / file]: [one plain sentence describing the specific risk — e.g. 'balance reads and the subsequent debit write don't appear to be in the same transaction, which could allow double-spend under concurrent requests']. Is this (a) a confirmed risk to track, (b) not actually a risk in this codebase, or (c) you're not sure?"
 
-Add a "skip all — mark as unverified" escape at the end of the message.
+Each question names the `path:line` range Phase 2a reread for that hazard.
+
+With a question tool, ask as many hazards per call as it accepts, each its own question offering (a), (b), (c) and "skip the rest — mark them unverified", and make the next call straight away. Without one, number the questions in a single message and end it with a "skip all — mark as unverified" escape.
 
 **Under headless `/adopt`** (the `--headless` directive propagated into this Phase-7 `/bootstrap`): do **not** pause for confirmation. Take the "skip all — mark as unverified" path automatically — write every candidate hazard `[UNVERIFIED]` and surface it on adopt's Phase-8 checklist. Never auto-confirm a hazard when no developer is present.
 
 Map each answer to a row status:
 - **(a) confirmed** → `Status = [VERIFIED]`
 - **(b) not a risk** → `Status = [REVIEWED: not a hazard — YYYY-MM-DD]` using today's date in that ISO format (write the row — kept for auditability, not dropped)
-- **(c) unsure / skip all** → a new row is `Status = [UNVERIFIED]` (graceful degradation); a row already in the table keeps its status
+- **(c) unsure / skip all**, and every hazard still unanswered when the developer chose "skip the rest" → a new row is `Status = [UNVERIFIED]` (graceful degradation); a row already in the table keeps its status
 
-Then write the `## Known Hazard Areas` table to FRAMEWORK-CONTEXT.md with the answered statuses. One row per hazard: `Area / file(s)` · `Hazard` (the specific risk) · `Status` · `Reviewed`. `Reviewed` is the day the row was added, or a person last confirmed or dismissed it, in ISO `YYYY-MM-DD`; nothing else changes it, and `Status`, not the date, says whether a person confirmed it. So a row this run adds gets today's date, `[UNVERIFIED]` included, and a row already in the table keeps its status and date unless the developer answers it (a) or (b).
+Then write the `## Known Hazard Areas` table to FRAMEWORK-CONTEXT.md with the answered statuses. One row per hazard: `Area / file(s)` · `Hazard` (the specific risk, plus the `path:line` range Phase 2a reread for it) · `Status` · `Reviewed`. `Reviewed` is the day the row was added, or a person last confirmed or dismissed it, in ISO `YYYY-MM-DD`; nothing else changes it, and `Status`, not the date, says whether a person confirmed it. So a row this run adds gets today's date, `[UNVERIFIED]` included, and a row already in the table keeps its status and date unless the developer answers it (a) or (b).
 
 - Write the Status cell as **bare text**, never inside Markdown code delimiters/backticks. Its complete
   value must be one accepted token: `[VERIFIED]`, `[SUSPECTED]`, `[UNVERIFIED]`, or
@@ -342,7 +381,7 @@ The five context sections — Production Architecture, Shared Libraries, Multi-T
 
 **Ground rules:**
 1. **Only fill a section that still carries its `*_PENDING` marker** (or the original template placeholder text). If a maintainer has written anything there, leave that section untouched.
-2. **Single-repo evidence only** (Verification Rule #1). Every statement must trace to something you Read/Grep'd: a config file, a dependency declaration, a bean registration. Never assert facts this repo cannot show — which other services call this API, why an org-wide convention exists, a shared library's full public surface.
+2. **Single-repo evidence only**. Every statement must trace to something you Read/Grep'd: a config file, a dependency declaration, a bean registration. Never assert facts this repo cannot show — which other services call this API, why an org-wide convention exists, a shared library's full public surface.
 3. **Open each drafted section** with: `<!-- Auto-drafted by /bootstrap on <date> from this repo's code. Describes what THIS repo shows; a maintainer should add the cross-repo context the code cannot prove. -->` — and delete that section's `*_PENDING` marker.
 4. **Verified negatives beat placeholders.** If a section has no signals, replace the placeholder with one line stating what was checked, e.g. `_No multi-tenancy signals found in this repo (no tenant identifiers, claims, or query filters as of <date>). If the system is multi-tenant at another layer, a maintainer should document it here._` — and still delete the marker.
 5. **Keep it scannable** — a short paragraph or a few bullets per section. These are context anchors, not documentation dumps.
@@ -359,7 +398,7 @@ No interactive confirmation here — the drafts land in the PR diff where review
 
 ### 3e: Initialise SECURITY_FINDINGS.md
 
-If `SECURITY_FINDINGS.md` does not exist at the repo root, create it using the template from `.claude/skills/` (or the framework template). Do not pre-populate findings — security findings come from `/security-review`, not from bootstrap analysis.
+If `SECURITY_FINDINGS.md` does not exist at the repo root, create it using the template from `.claude/skills/` (or the framework template). Do not pre-populate findings — security findings come from `/security-gate`, not from bootstrap analysis.
 
 If `SECURITY_FINDINGS.md` already exists, leave it entirely alone.
 
@@ -389,9 +428,11 @@ Run `pwsh -NoProfile -File scripts/bootstrap-baseline.ps1 -Mode Record -ClaimsPa
 (Windows PowerShell 5.1 fallback: `powershell -NoProfile -ExecutionPolicy Bypass -File` with the
 same arguments), then delete the claims file. Exit 0 writes `.claude/bootstrap-baseline.tsv`; commit
 it with the other artifacts. Each `UNCLAIMED` line it prints is a statement no claim covers: add a
-claim for each one a pass finding supports and rerun, and report the rest with why. Exit 1 lists each
-refused claim (text that is not one whole statement, or evidence matching no file outside the paths
-`framework-ownership.json` lists): correct the claims file and rerun. Exit 2, or no PowerShell host,
+claim for each one a pass finding supports and rerun, and report the rest with why. Each `EMPTY` line
+names a zero-byte file a claim's evidence matched, which evidences nothing and is not recorded: add a
+`TECH_DEBT.md` block for it (delete the file or give it content) unless the register names it. Exit 1
+lists each refused claim (text that is not one whole statement, or evidence matching no non-empty file
+outside the paths `framework-ownership.json` lists): correct the claims file and rerun. Exit 2, or no PowerShell host,
 records nothing: report it, and the next `/rebootstrap` runs in full. If the completion gate's repairs
 change `AGENTS.md`, the hazard table or a file `framework-ownership.json` does not list, record again.
 
@@ -431,8 +472,9 @@ Then output:
 - Top 3 architectural risks
 - Top 3 quick wins (including the Severity-High no-test-suite entry when A5 found no test sources)
 - Files generated/modified
-- **Rebootstrap baseline (3f)**: the `RECORDED` line verbatim and why each `UNCLAIMED` statement has no claim, or why no baseline was recorded.
-- **Repository knowledge discovery (A8)**: list each new review draft with body provenance, scope, confidence, counterevidence, unresolved dependencies, draft-pending-review state, and semantic refresh trigger/result; also list skipped duplicates/owner-routed items, actual reads, inventory-only/excluded/inaccessible areas, and the next bounded continuation. State that drafts await PR review and changed no owner-authored knowledge.
+- **Phase 2a recheck**: each finding dropped because its cited evidence did not show it, with the reason, or "none dropped".
+- **Rebootstrap baseline (3f)**: the `RECORDED` line verbatim, why each `UNCLAIMED` statement has no claim, and each `EMPTY` path with its `TECH_DEBT.md` item, or why no baseline was recorded.
+- **Repository knowledge discovery (A8)**: list each new review draft with body provenance, scope, confidence, counterevidence, unresolved dependencies, draft-pending-review state, and semantic refresh trigger/result; also list skipped duplicates/owner-routed items, actual reads, inventory-only/excluded/inaccessible areas, and the next bounded continuation. For each new project skill add one plain-language line: the operation, its instance count, its exemplar path, and the Common Tasks line its `## After review` paragraph names. Also list each qualifying operation left over after the three-draft limit and each leftover `references/project-pattern.md`. State that drafts await PR review and changed no owner-authored knowledge.
 - **FRAMEWORK-CONTEXT.md sections drafted from code (3d-ter)**: one line per section — what was found (e.g. "Cross-Service Communication: two named `RestClient` beans with Resilience4j retry, RabbitMQ via Spring AMQP") or the verified negative. Remind the user: these describe what the code shows; anything about *other* repos and services still needs a maintainer to fill in (the drafted comment in each section says exactly that).
 
 **Important**: the Conventions section was generated from code analysis and your Phase 2b answers. Verify it before relying on it — sections marked `<!-- INFERRED -->` flag specific areas where the code gave conflicting signals that couldn't be resolved automatically. All other sections reflect observed code patterns; review them for accuracy, not for AI-architecture decisions.
@@ -443,7 +485,7 @@ Unless this `/bootstrap` is being invoked from within `/adopt`, emit a prioritiz
 
 1. For each `<!-- INFERRED -->` convention: "The code gave mixed signals on [area]; I wrote **[rule]**. Is that the team's intent? (AGENTS.md > Conventions > [subsection])"
 2. For each `(c) unsure` or tooling-only hazard from 3d-bis: "Is [specific risk] real in this codebase? If you're not sure, leave it as it is. (FRAMEWORK-CONTEXT.md > Known Hazard Areas)"
-3. For each skill whose frontmatter says `origin: discovered`, fold in the existing plain-language skill line from the report as a yes/no question with its skill file pointer.
+3. For each skill whose frontmatter says `origin: discovered`, fold in the existing plain-language skill line from the report as a yes/no question with its skill file pointer; a yes means applying its `## After review` paragraph.
 
 Emit the result in a fenced code block whose first line is exactly:
 
@@ -455,3 +497,5 @@ Paste this into your PR (or commit message)
 If every category is empty, replace the questions with the single line: `No open judgment calls — the run resolved everything against your code.`
 
 Then nudge the developer to commit these changes on a branch and open a PR; paste the block above into the description so your team sees what needs a human answer.
+
+End the report with **What now**, in three lines: from here on the developer describes a task in plain words (or names a workflow such as `/fix` or `/feature`), and you plan and wait for their go-ahead before changing code; run `/review` before opening a pull request; `docs/getting-started.md` walks through a first task.

@@ -2,22 +2,36 @@
 # before/after measurement, and shows nothing about what caused a value to be what it is.
 # Usage: pwsh -NoProfile -File scripts/metrics.ps1 [path ...]  (default: whole repo)
 $ErrorActionPreference = 'SilentlyContinue'
-$root = (git rev-parse --show-toplevel 2>$null); if (-not $root) { $root = (Get-Location).Path }
-Set-Location $root
-$paths = if ($args.Count -gt 0) { $args } else { @('.') }
+# A relative scope is the caller's, so it resolves before the cd to the repository root; the whole repository is the default.
+# Windows PowerShell 5.1 cannot start in a folder whose name has [ or ] and falls back to its own install folder; the process
+# working directory still holds the real one.
+$caller = (Get-Location).Path
+if ($PSVersionTable.PSEdition -ne 'Core' -and $caller -eq $PSHOME -and [Environment]::CurrentDirectory -ne $PSHOME) { $caller = [Environment]::CurrentDirectory }
+$root = (git -C $caller rev-parse --show-toplevel 2>$null); if (-not $root) { $root = $caller }
+$scopeLabel = if ($args.Count -gt 0) { $args } else { @('.') }
+$paths = @()
+if ($args.Count -gt 0) {
+    foreach ($arg in $args) {
+        $full = if ([IO.Path]::IsPathRooted($arg)) { [string]$arg } else { Join-Path $caller $arg }
+        if (-not (Test-Path -LiteralPath $full)) { [Console]::Error.WriteLine("metrics: path not found: $arg"); exit 2 }
+        $paths += (Resolve-Path -LiteralPath $full).ProviderPath
+    }
+} else { $paths = @($root) }
+Set-Location -LiteralPath $root
 
-function Count([string]$rx) {
-    $files = Get-ChildItem -Path $paths -Recurse -File -Include *.java -ErrorAction SilentlyContinue |
+function Count([string]$rx, [switch]$CaseSensitive) {
+    $files = Get-ChildItem -LiteralPath $paths -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -eq '.java' } |
         Where-Object { $_.FullName -notmatch '[\\/](target|build|out|bin|\.gradle|node_modules|dist)[\\/]' }
     if (-not $files) { return 0 }
-    ($files | Select-String -Pattern $rx -ErrorAction SilentlyContinue | Measure-Object).Count
+    ($files | Select-String -Pattern $rx -CaseSensitive:$CaseSensitive -ErrorAction SilentlyContinue | Measure-Object).Count
 }
 
 $m = [ordered]@{
     concatenated_logging               = (Count '\b(log|logger)\.(trace|debug|info|warn|error)\(\s*("[^"]*"\s*\+|String\.format\()')
     analyzer_suppressions              = (Count '//\s*(NOSONAR|NOPMD)|CHECKSTYLE[:.]OFF|@SuppressFBWarnings|@SuppressWarnings\(\s*\{?\s*"(all|PMD|checkstyle|java:S)')
     system_out_println                 = (Count 'System\.(out|err)\.print|\.printStackTrace\(\)')
-    todo_hack_fixme                    = (Count '(TODO|HACK|FIXME)')
+    todo_hack_fixme                    = (Count '(TODO|HACK|FIXME)' -CaseSensitive)
     not_implemented_throws             = (Count 'throw\s+new\s+UnsupportedOperationException')
     concrete_service_instantiation_dip = (Count 'new\s+[A-Za-z0-9_]+(Service|Repository|Handler|Manager)\(')
     field_injection                    = (Count '@Autowired\s+(private|protected|public)\s')
@@ -36,7 +50,8 @@ $ciPresent = (Test-Path 'bitbucket-pipelines.yml') -or (Test-Path 'bitbucket-pip
 $covPct = $null
 # JaCoCo XML: Maven target/site/jacoco/jacoco.xml, Gradle build/reports/jacoco/**/*.xml. The
 # report-level LINE counter is the whole-report line coverage.
-$covFile = Get-ChildItem -Path . -Recurse -File -Include 'jacoco.xml', 'jacocoTestReport.xml' -ErrorAction SilentlyContinue |
+$covFile = Get-ChildItem -LiteralPath . -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -eq 'jacoco.xml' -or $_.Name -eq 'jacocoTestReport.xml' } |
     Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($covFile) {
     try {
@@ -53,11 +68,12 @@ if ($covFile) {
     } catch {}
 }
 if ($null -eq $covPct) {
-    $covFile = Get-ChildItem -Path . -Recurse -File -Filter '*cobertura*.xml' -ErrorAction SilentlyContinue |
+    $covFile = Get-ChildItem -LiteralPath . -Recurse -File -Filter '*cobertura*.xml' -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($covFile) { try { $xml = [xml](Get-Content $covFile.FullName -Raw); $lr = $xml.coverage.'line-rate'; if ($lr) { $covPct = [math]::Round([double]$lr * 100, 1) } } catch {} }
+    if ($covFile) { try { $xml = [xml](Get-Content -LiteralPath $covFile.FullName -Raw); $lr = $xml.coverage.'line-rate'; if ($lr) { $covPct = [math]::Round([double]$lr * 100, 1) } } catch {} }
 }
-$buildFiles = Get-ChildItem -Path . -Recurse -File -Include pom.xml, *.gradle, *.gradle.kts -ErrorAction SilentlyContinue |
+$buildFiles = Get-ChildItem -LiteralPath . -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -eq 'pom.xml' -or $_.Name -like '*.gradle' -or $_.Name -like '*.gradle.kts' } |
     Where-Object { $_.FullName -notmatch '[\\/](target|build|\.gradle|node_modules)[\\/]' }
 $nullness = [bool]($buildFiles | Select-String -Pattern 'nullaway|checkerframework|jspecify' -ErrorAction SilentlyContinue | Select-Object -First 1)
 $warnErr  = [bool]($buildFiles | Select-String -Pattern '-Werror|<failOnWarning>\s*true|failOnWarning\s*=\s*true|allWarningsAsErrors' -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -68,4 +84,4 @@ $r = [ordered]@{
     warnings_as_errors = $warnErr
     has_tests          = ($m.test_annotations -gt 0)
 }
-[pscustomobject]@{ stack = 'java'; scope = ($paths -join ' '); metrics = $m; readiness = $r } | ConvertTo-Json -Depth 4
+[pscustomobject]@{ stack = 'java'; scope = ($scopeLabel -join ' '); metrics = $m; readiness = $r } | ConvertTo-Json -Depth 4

@@ -61,7 +61,9 @@ These mirror the in-deck speaker notes (press **N**), collected here for printin
 ### 6 · Four pillars
 - Verification, Leanness, SOLID, Boy Scout — the standards a good lead enforces in review, now
   enforced continuously.
-- SOLID is **literal and mandatory**, with a **deterministic** CI backstop (not just an LLM opinion).
+- SOLID is three concrete rules, not a slogan: one reason to change, polymorphism at the third arm,
+  a seam only where project evidence needs one. `solid-check` reviews it on request; a deterministic
+  direction check (ArchUnit) exists only once the team wires it into blocking CI.
 - If challenged on "leanness vs SOLID": SOLID governs *structure*, leanness governs *ceremony beyond
   that structure* — they're reconciled, not in conflict.
 
@@ -97,7 +99,7 @@ These mirror the in-deck speaker notes (press **N**), collected here for printin
 - Kills the "but we're on local Bitbucket, not GitHub cloud" objection up front.
 - GitHub Actions / Copilot cloud agent / Rovo Dev are **not** required. Supported execution is
   Windows-only: PowerShell 7 primary, native Windows PowerShell 5.1 fallback.
-- VS Code hooks are Preview, on by default, can be turned off by the organization, and the full lifecycle remains uncertified;
+- VS Code hooks depend on the harness (Local: Preview, on by default; Copilot: both hook files run), can be turned off by the organization, and the full lifecycle remains uncertified;
   use the actual-host canaries before claiming the hooks are live.
 
 ### 12 · Adoption path
@@ -148,7 +150,7 @@ Insights. Copilot coding-agent cloud hook execution is unsupported.
 automatically, and nothing in the output supports a comparative claim.
 
 **"What's the maintenance burden?"**
-Mainly keeping AGENTS.md current as conventions evolve — a few hundred budgeted lines, with drift
+Mainly keeping AGENTS.md current as conventions evolve — kept under a 16 KB budget, with drift
 checks that flag when the Copilot digest or docs fall behind. The tech lead owns it; it's a first-class artifact.
 
 **"What if someone needs to ship a hotfix right now?"**

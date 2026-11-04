@@ -22,8 +22,8 @@ Exit codes:
   2  usage error
   3  refused before mutation (path escape, reparse-point ancestor, destination collision,
      unreadable source)
-  4  -Freeze refused: a plan entry's source or destination is ignored by Git; one IGNORED line names
-     each such entry, and nothing was frozen
+  4  -Freeze refused: a plan entry's source or destination is ignored by Git, or its source is tracked with
+     local changes Git is told not to see; one IGNORED line names each such entry, and nothing was frozen
   5  CANT-VERIFY — the artifact could not be examined, legacy evidence carries no pre-move digest, or
      Git could not say whether a -Freeze path is ignored
   6  FAIL — an archived candidate's bytes differ from the frozen digest, or a required frozen entry
@@ -85,6 +85,15 @@ function Resolve-AaRepositoryPath {
     return $full
 }
 
+# An entry is a link only when it is a reparse point whose LinkType is SymbolicLink or Junction, or that
+# reports a Target. Cloud-files folders (OneDrive) are reparse points with neither and are not links.
+# Never reduce this to the attribute alone, and never accept a link by anything looser than this test.
+function Test-IsLinkEntry {
+    param($Entry)
+    if (-not $Entry -or ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { return $false }
+    if ([string]$Entry.LinkType -in 'SymbolicLink', 'Junction') { return $true }
+    return ([string]($Entry.Target -join '')).Length -gt 0
+}
 # A dangling link is visible to Get-Item -Force where Test-Path reports false; do not weaken this
 # to a Test-Path guard.
 function Get-AaReparseAncestor {
@@ -93,7 +102,7 @@ function Get-AaReparseAncestor {
     $current = [IO.Path]::GetFullPath($Path)
     while ($true) {
         $item = Get-Item -Force -LiteralPath $current -ErrorAction SilentlyContinue
-        if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return $current }
+        if ($item -and (Test-IsLinkEntry $item)) { return $current }
         if ($current -eq $rootFull) { return $null }
         $parent = Split-Path -Parent $current
         if (-not $parent -or $parent -eq $current) { return $null }
@@ -166,10 +175,16 @@ function Invoke-AaGit {
             return [pscustomobject]@{ Started = $false; ExitCode = $null; Output = $null; RecordCount = 0 }
         }
     }
+    # A caller's pathspec switches would change what every pathspec below means (GIT_LITERAL_PATHSPECS reads the
+    # ':(literal)' prefix as part of the file name), so the child runs without them and they are restored after.
+    $pathspecNames = @('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS')
+    $priorPathspec = @{}
+    foreach ($name in $pathspecNames) { $priorPathspec[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
     $priorPreference = $ErrorActionPreference
     $stdout = @()
     $exitCode = $null
     try {
+        foreach ($name in $pathspecNames) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = $null
         try {
@@ -181,6 +196,7 @@ function Invoke-AaGit {
         }
     } finally {
         $ErrorActionPreference = $priorPreference
+        foreach ($name in $pathspecNames) { [Environment]::SetEnvironmentVariable($name, $priorPathspec[$name], 'Process') }
     }
     $normalized = (@($stdout | ForEach-Object { ([string]$_).TrimEnd("`r") }) -join "`n")
     return [pscustomobject]@{
@@ -209,6 +225,20 @@ function Test-AaGitIgnored {
     return ($tracked.ExitCode -eq 1)
 }
 
+# $true when Git tracks the path but is told not to see its local changes (skip-worktree or assume-unchanged: an 'S' or a
+# lower-case tag in ls-files -v), so its bytes on disk are one developer's and check-ignore never reports it; $false when
+# not; $null when Git could not answer. Matched ignoring case, as Windows Git matches a path whose letter case changed on disk.
+function Test-AaGitSkipped {
+    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$Relative)
+    # Only each line's tag is read; without -z Git quotes a name holding a line break, so one entry is one line.
+    $listed = Invoke-AaGit -Root $Root -GitArgs @('ls-files', '-v', '--', ":(icase,literal)$Relative")
+    if (-not $listed.Started -or $listed.ExitCode -ne 0) { return $null }
+    foreach ($record in @(([string]$listed.Output).Split([char]10))) {
+        if ($record.Length -gt 2 -and ($record[0] -ceq 'S' -or [char]::IsLower($record[0]))) { return $true }
+    }
+    return $false
+}
+
 # Windows opens a path whose spelling differs from the file's name (letter case, a trailing dot or
 # space, an 8.3 short name, another Unicode form) while Git judges the spelling it is given, so a
 # misspelt plan could freeze an ignored file. Every source segment must equal its on-disk name.
@@ -223,6 +253,8 @@ function Test-AaExactSpelling {
     return $true
 }
 
+# Pathspecs here are :(literal): a bare 'cfg[1].yml' is a glob that matches a committed 'cfg1.yml', so a tracked bracketed
+# file was recorded untracked, or with the sibling's revision and status. No icase: -Capture does not check the spelling, and icase would let a case-variant sibling supply the revision and status.
 # Historical attribution, kept strictly separate from the raw-byte oracle. "unavailable" means Git
 # could not answer; it is never a trust verdict and never a corruption finding.
 function Get-AaProvenance {
@@ -241,14 +273,14 @@ function Get-AaProvenance {
     if ($shallow.Started -and $shallow.ExitCode -eq 0) {
         $result.historyDepth = if ($shallow.Output -ceq 'true') { 'shallow' } else { 'full' }
     }
-    $tracked = Invoke-AaGit -Root $Root -GitArgs @('ls-files', '--error-unmatch', '--', $Relative)
+    $tracked = Invoke-AaGit -Root $Root -GitArgs @('ls-files', '--error-unmatch', '--', ":(literal)$Relative")
     if ($tracked.Started -and $tracked.ExitCode -eq 0) {
         $result.provenance = 'tracked'
-        $lastCommit = Invoke-AaGit -Root $Root -GitArgs @('log', '-1', '--format=%H', '--', $Relative)
+        $lastCommit = Invoke-AaGit -Root $Root -GitArgs @('log', '-1', '--format=%H', '--', ":(literal)$Relative")
         if ($lastCommit.Started -and $lastCommit.ExitCode -eq 0 -and $lastCommit.Output -match '^[0-9a-f]{40}$') {
             $result.provenanceRevision = $lastCommit.Output
         }
-        $status = Invoke-AaGit -Root $Root -GitArgs @('status', '--porcelain', '--', $Relative)
+        $status = Invoke-AaGit -Root $Root -GitArgs @('status', '--porcelain', '--', ":(literal)$Relative")
         if ($status.Started -and $status.ExitCode -eq 0) {
             $result.localModification = if ($status.RecordCount -gt 0) { 'modified' } else { 'clean' }
         }
@@ -332,10 +364,25 @@ function Get-AaIntegrityBlock {
 }
 
 function Read-AaJsonDocument {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$RequireObject)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "evidence file '$Path' is missing or not a regular file" }
-    try { return (Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json) }
+    # The plan and the marker are written UTF-8 without a BOM; Windows PowerShell 5.1 decodes a BOM-less file
+    # as the ANSI code page unless told otherwise, so a non-ASCII file name would read back as another string.
+    # -Encoding UTF8 reads UTF-8 with or without a BOM on both hosts.
+    $raw = Get-Content -Raw -Encoding UTF8 -LiteralPath $Path
+    # A marker is a JSON object. A zero-byte or literal 'null' file parses to $null without error, and
+    # pwsh unrolls a top-level array into its elements (so '[<marker>]' would pass as the marker), so the
+    # text is checked before parsing. The real type is tested afterwards: [pscustomobject] is the psobject
+    # accelerator, which every value passes.
+    if ($RequireObject -and ($null -eq $raw -or -not ([string]$raw).TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n").StartsWith('{', [StringComparison]::Ordinal))) { throw "evidence file '$Path' is empty or not a JSON object" }
+    try { $document = ($raw | ConvertFrom-Json) }
     catch { throw "evidence file '$Path' is not valid JSON: $($_.Exception.Message)" }
+    if ($RequireObject -and $document -isnot [System.Management.Automation.PSCustomObject]) { throw "evidence file '$Path' is empty or not a JSON object" }
+    # A marker is returned whole. A plan read returns as it always did: Windows PowerShell 5.1 emits a
+    # top-level array as one value, and unrolling it here keeps a one-element plan array readable the way
+    # pwsh, which unrolls in ConvertFrom-Json, reads it.
+    if ($RequireObject) { return ,$document }
+    return $document
 }
 
 # Writes the complete document only after it has been fully serialized. Existing evidence is
@@ -418,7 +465,7 @@ function Test-AaIntegrityStructure {
 function Invoke-AaVerify {
     param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$EvidenceFile)
     $lines = New-Object System.Collections.Generic.List[string]
-    try { $document = Read-AaJsonDocument -Path $EvidenceFile }
+    try { $document = Read-AaJsonDocument -Path $EvidenceFile -RequireObject }
     catch { $lines.Add("CANT-VERIFY: $($_.Exception.Message)."); return [pscustomobject]@{ Result = 'CANT-VERIFY'; Lines = $lines } }
     $legacyMarker = ($null -ne $document.PSObject.Properties['archivedOriginals']) -and ($null -eq $document.PSObject.Properties['archiveIntegrity'])
     $block = Get-AaIntegrityBlock -Document $document
@@ -489,7 +536,7 @@ function Stop-AaFrozenMove {
 function Invoke-AaFreeze {
     param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$MarkerPath, [Parameter(Mandatory = $true)][string]$InventoryPlanPath)
     try {
-        $document = Read-AaJsonDocument -Path $MarkerPath
+        $document = Read-AaJsonDocument -Path $MarkerPath -RequireObject
         $script:AaValidationRoot = $Root
         $existing = Test-AaIntegrityStructure -Document $document
         if (-not $existing.Valid) { throw "existing marker $($existing.Detail)" }
@@ -536,12 +583,15 @@ function Invoke-AaFreeze {
             }
             $sourceIgnored = Test-AaGitIgnored -Root $Root -Relative $pair.Original
             $destinationIgnored = Test-AaGitIgnored -Root $Root -Relative $pair.Destination
-            if ($null -eq $sourceIgnored -or $null -eq $destinationIgnored) {
+            # A tracked source marked skip-worktree or assume-unchanged holds local bytes Git does not see, as an ignored one does.
+            $sourceSkipped = if ($null -ne $sourceIgnored -and $null -ne $destinationIgnored) { Test-AaGitSkipped -Root $Root -Relative $pair.Original } else { $false }
+            if ($null -eq $sourceIgnored -or $null -eq $destinationIgnored -or $null -eq $sourceSkipped) {
                 Write-AaError "CANT-VERIFY: Git could not say whether '$($pair.Original)' or '$($pair.Destination)' is ignored; nothing was frozen. Run inside the repository's work tree (not a submodule path) with Git available and no GIT_DIR/GIT_WORK_TREE routing."
                 exit 5
             }
             $which = @(@('source', 'destination') | Where-Object { ($_ -eq 'source' -and $sourceIgnored) -or ($_ -eq 'destination' -and $destinationIgnored) })
             if ($which.Count -gt 0) { $ignoredLines += "IGNORED: $($pair.Original) -> $($pair.Destination) ($($which -join ' and ') ignored by Git)" }
+            elseif ($sourceSkipped) { $ignoredLines += "IGNORED: $($pair.Original) -> $($pair.Destination) (source tracked, but Git is told not to see its local changes: skip-worktree or assume-unchanged)" }
         }
         if ($ignoredLines.Count -gt 0) {
             foreach ($line in $ignoredLines) { Write-AaError $line }
@@ -571,7 +621,7 @@ function Invoke-AaMoveFrozen {
     param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$MarkerPath, [Parameter(Mandatory = $true)][string]$OriginalRelative, [Parameter(Mandatory = $true)][string]$DestinationRelative)
     $document = $null
     try {
-        $document = Read-AaJsonDocument -Path $MarkerPath
+        $document = Read-AaJsonDocument -Path $MarkerPath -RequireObject
         $script:AaValidationRoot = $Root
         $shape = Test-AaIntegrityStructure -Document $document -AllowUnverified
         if (-not $shape.Valid) { throw "marker $($shape.Detail)" }
@@ -591,7 +641,11 @@ function Invoke-AaMoveFrozen {
             if ($recovery -eq 'PASS') {
                 $entry.verified = $true
                 $document.archivedOriginals = @($document.archiveIntegrity.entries | Where-Object { $_.verified } | ForEach-Object { [string]$_.destination })
-                Write-AaJsonDocument -Root $Root -Path $MarkerPath -Document $document
+                try { Write-AaJsonDocument -Root $Root -Path $MarkerPath -Document $document }
+                catch {
+                    Write-AaError "ERROR: archive '$DestinationRelative' already matches its frozen digest (moved in an earlier run), but the marker could not be updated: $($_.Exception.Message) Retry the same -MoveFrozen to record it."
+                    exit 3
+                }
                 Write-Output "RECOVERED: '$OriginalRelative' -> '$DestinationRelative' already matches the pre-frozen digest."
                 return
             }
@@ -603,9 +657,34 @@ function Invoke-AaMoveFrozen {
         if ([int64]$sourceBytes.LongLength -ne [int64]$entry.byteLength -or (Get-AaSha256Hex -Bytes $sourceBytes) -cne ([string]$entry.sha256).ToLowerInvariant()) {
             Stop-AaFrozenMove -Root $Root -MarkerPath $MarkerPath -Document $document -Message "frozen source '$OriginalRelative' changed before its archive move; it was not moved or re-hashed." -ExitCode 6
         }
+    } catch {
+        # Nothing has moved yet: a refusal here (unknown or already verified entry, missing source,
+        # existing destination, unreadable marker) exits 3 and leaves the marker byte-for-byte as it was,
+        # so a retried or mistyped call cannot poison an adoption that is still intact.
+        Write-AaError "ERROR: frozen archive move '$OriginalRelative' -> '$DestinationRelative' refused before anything moved: $($_.Exception.Message) The marker was not changed."
+        exit 3
+    }
+    try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
         Move-Item -LiteralPath $source -Destination $destination
     } catch {
+        # Re-examine before deciding. Source still present at its frozen digest and no destination:
+        # nothing moved (a share lock from an editor or scanner, a file where a folder should be),
+        # so this is a refusal and the marker stays as it was. Any other state keeps failed-marking.
+        $moveError = $_.Exception.Message
+        $nothingMoved = $false
+        try {
+            $srcNow = Get-Item -Force -LiteralPath $source -ErrorAction SilentlyContinue
+            $dstNow = Get-Item -Force -LiteralPath $destination -ErrorAction SilentlyContinue
+            if ($srcNow -and -not $dstNow) {
+                $nowBytes = [IO.File]::ReadAllBytes($source)
+                $nothingMoved = ([int64]$nowBytes.LongLength -eq [int64]$entry.byteLength -and (Get-AaSha256Hex -Bytes $nowBytes) -ceq ([string]$entry.sha256).ToLowerInvariant())
+            }
+        } catch { $nothingMoved = $false }
+        if ($nothingMoved) {
+            Write-AaError "ERROR: frozen archive move '$OriginalRelative' -> '$DestinationRelative' refused before anything moved: $moveError The source is intact at its frozen digest and the destination is absent; the marker was not changed. Retry once the cause is cleared."
+            exit 3
+        }
         Stop-AaFrozenMove -Root $Root -MarkerPath $MarkerPath -Document $document -Message "frozen archive move '$OriginalRelative' -> '$DestinationRelative' failed: $($_.Exception.Message)" -ExitCode 3
     }
     $detail = ''

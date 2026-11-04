@@ -69,7 +69,7 @@ $railsTest = @'
 
 $railsDesign = @'
 **DO NOT WRITE ANY CODE.** Produce a design document only.
-1. Understand the requirement — goal, users, acceptance criteria, scope boundary.
+1. Understand the requirement — goal, users, acceptance criteria, scope boundary; on a material gap, ask the tech-lead questions (plan gate) and wait before step 2.
 2. Analyse impact — layers affected, files changing, patterns to reuse.
 3. Consider at least two approaches with pros/cons and effort estimates.
 4. Recommend, with specifics — component structure, state, services, tests.
@@ -99,7 +99,7 @@ $railsSecurity = @'
 ## Security-sensitive surface detected
 
 This prompt touches a security- or money-sensitive area (auth, payments, balances, ledgers, idempotency, secrets). DORA's evidence is that AI amplifies existing weaknesses fastest here, so this overlay applies ON TOP OF any workflow rails above. Before presenting the change as complete:
-1. Run /security-review on the diff (or invoke the security-auditor agent) — do not self-certify.
+1. Run this repository's security-gate skill (.claude/commands/security-gate.md; on Copilot CLI, not the CLI's built-in security agent) on the diff before presenting it as complete — it captures the scope bundle and runs the security-auditor on it; the auditor refuses a bare diff request. Do not self-certify.
 2. Financial logic: establish the applicable invariant, tolerance, and preconditions from policy, implementation, tests, or executable evidence; preserve demonstrated negative-amount, duplicate-effect, precision/rounding, and temporal controls. A type or mechanism name alone is not a verdict.
 3. For state changes, inspect the actual atomic, optimistic, or idempotency mechanism and relevant interleaving; report an unsafe outcome or scoped policy violation demonstrated by source, interleaving, or executable evidence, otherwise retain uncertainty.
 4. Record anything you could not fully verify in SECURITY_FINDINGS.md.
@@ -107,8 +107,8 @@ If this prompt does NOT actually touch a sensitive surface, say so and skip this
 '@
 
 $railsPlanGate = @'
-## Plan gate (present -> clarify -> confirm)
-Before writing code: post a short plan (files to change, order of operations, how you'll verify) AND any clarifying questions for whatever is underspecified — do not guess past a material ambiguity to seem helpful. Then WAIT for the developer's explicit go-ahead before editing code. Skip the wait only for a trivial, unambiguous change (typo, one-liner), and say that you're skipping it and why.
+## Plan gate (ask -> plan -> confirm)
+Before writing code: if the request leaves a material gap, ASK FIRST — at most five tech-lead questions (who consumes this and what breaks for them; what fails and how you'd know in production; rollback; data that moves or changes shape; blast radius against the hazard list), each with the assumption you'd otherwise make — and post the plan only after the answers. Otherwise post the plan now (files to change, order of operations, how you'll verify), each assumption with the file, command or query that verified it or marked unverified. Do not guess past a material ambiguity to seem helpful. Then WAIT for the developer's explicit go-ahead before editing code. Skip the wait only for a trivial, unambiguous change (typo, one-liner), and say that you're skipping it and why.
 '@
 
 $railsExecutionSafety = @'
@@ -116,7 +116,9 @@ $railsExecutionSafety = @'
 Derive all six command categories, but run only safely executable verification. A recorded migration/deploy command is manual/CI-only unless repository evidence identifies that exact invocation as non-mutating validation/dry-run, or the developer explicitly authorizes execution against a known target. Otherwise report it as recorded but not run.
 '@
 
-$inputJson = [Console]::In.ReadToEnd()
+# The agents send the event as UTF-8. [Console]::In would decode it with the console's input code page (437, 850 or
+# 1252 on a default Windows console), so the stream is read as UTF-8; [Console]::InputEncoding is left alone, as it is the user's console's.
+$inputJson = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))).ReadToEnd()
 if ([string]::IsNullOrEmpty($inputJson)) { exit 0 }
 $isClaude = $inputJson -match '"hook_event_name"'
 
@@ -132,11 +134,18 @@ try {
 }
 if ([string]::IsNullOrEmpty($prompt) -and $isClaude) { exit 0 }
 
+# A finished background task (a subagent, a build) makes Claude Code start a continuation turn whose
+# prompt is one <task-notification>...</task-notification> block, not text the developer typed (observed
+# on Claude Code 2.1.300). Routing it re-injects the rails and can re-route the turn, so it is a no-op;
+# a request typed after the block is not a notification and routes.
+$noteText = $prompt.Trim([char[]]@(0xFEFF, 32, 9, 10, 13))
+if ($isClaude -and $noteText.StartsWith('<task-notification>', [StringComparison]::Ordinal) -and $noteText.EndsWith('</task-notification>', [StringComparison]::Ordinal)) { exit 0 }
+
 # Skip if the user already chose a workflow.
 if ($prompt.StartsWith('/') -and $isClaude) { exit 0 }
 
 $routeEligible = -not [string]::IsNullOrEmpty($prompt) -and -not $prompt.StartsWith('/')
-$lc = if ($routeEligible) { $prompt.ToLower() } else { '' }
+$lc = if ($routeEligible) { $prompt.ToLowerInvariant() } else { '' }
 
 # Priority order: review > debt > design > test > fix > refactor > feature
 $intent = ''
@@ -158,7 +167,7 @@ if ($isQuestion -and -not $hasImperative -and $intent -in @('fix','feature','ref
 
 # Security overlay fires IN ADDITION to any workflow intent -- it is not an
 # exclusive intent, so a security-relevant feature still gets the feature rails.
-$sensitive = $lc -match '(payment|balance|ledger|transaction|transfer|\bdebit\b|\bcredit\b|refund|settle|idempotenc|reconcil|\bauth\b|authenticat|authori[sz]|login|password|secret|token|credential|session|cookie|\bjwt\b|\bcsrf\b|\bcors\b|permission|\brole\b|\bpii\b|personal data|encrypt|decrypt|deserializ|money|currency)'
+$sensitive = $lc -match '(payment|balance|ledger|transaction|transfer|\bdebit\b|\bcredit\b|refund|settle|idempotenc|reconcil|\bauth\b|authenticat|authori[sz]|login|password|secret|token|credential|session|cookie|\bcsrf\b|\bcors\b|permission|\brole\b|\bpii\b|personal data|encrypt|decrypt|deserializ|money|currency|api[ _-]?key|(?<![\w.])40[13]s?\b|forbid|access[ _-]?control|jwt|oauth|openid|\boidc|oidc\b|\bsso\b|saml|hmac|\bmfa|mfa\b|2fa\b|two[ _-]?factor)'
 
 if ([string]::IsNullOrEmpty($intent) -and -not $sensitive -and $isClaude) { exit 0 }
 
@@ -204,8 +213,8 @@ if ($inputJson -match '"hook_event_name"') {
     $repoRoot = (& git -C $candidateRoot rev-parse --show-toplevel 2>$null | Select-Object -First 1)
     $queuedText = ''
     if ($repoRoot) {
-        $repoRoot = [IO.Path]::GetFullPath($repoRoot.Trim())
-        $queueFile = Join-Path $repoRoot '.claude\.state\boy-scout-queue'
+        # The queue lives in the install (boy-scout-check.ps1 writes it there), which may sit below the git root.
+        $queueFile = Join-Path $candidateRoot '.claude\.state\boy-scout-queue'
         if (Test-Path -LiteralPath $queueFile) {
             $queuedText = [string](Get-Content -LiteralPath $queueFile -Raw)
             Remove-Item -LiteralPath $queueFile -Force

@@ -5,9 +5,15 @@
 # Both modes hash the working tree (tracked plus untracked, not ignored) with git hash-object, never a
 # commit SHA: a squash merge, a fresh clone or a shallow clone sees the same content the same way.
 # Paths listed in framework-ownership.json and the baseline file itself are never application churn;
-# AGENTS.md is compared line by line instead, so a hand-edited line is reported as EDITED.
+# AGENTS.md is compared line by line instead, so a hand-edited line is reported as EDITED. An untracked
+# file in a tool's cache or build output, or in the installer's update backup, never reaches a fresh
+# clone, so it is not content even when the repository's ignore rules miss it.
 # A recorded file whose content now sits at exactly one new path moved (RENAMED): its claims follow it,
 # and the files the Known Hazard Areas rows name are recorded so /rebootstrap can re-point those rows.
+# The baseline lists each file a claim's pattern matched once (file rows) and a claim's evidence as the pattern alone, so
+# it grows with the repository, not with claims times files. A carried claim whose files changed keeps one row per file as
+# recorded, and so does every schema 1 baseline; both read the same way.
+# A zero-byte file evidences nothing: both modes leave it out of every claim's evidence, and Record names it (EMPTY).
 # Exit codes: 0 done; 1 INVALID input; 2 CANNOT EXAMINE; 3 (Impact) no usable baseline, run in full.
 [CmdletBinding()]
 param(
@@ -26,10 +32,31 @@ $script:Manifests = @{
     java      = @{ Project = @('pom.xml', 'build.gradle', 'build.gradle.kts'); Workspace = @('settings.gradle', 'settings.gradle.kts') }
 }
 $script:Kinds = @('scoped', 'universal', 'absence')
+# Git's empty blob in a SHA-1 and in a SHA-256 repository.
+$script:EmptyBlobs = @('e69de29bb2d1d6434b8b29ae775ad8c2e48c5391', '473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813')
+# Untracked tool output: the Angular CLI template's root-level output folders, and at any depth the caches
+# and Vitest browser mode's failure screenshots, which it writes beside the spec.
+# Anchoring the output folders keeps a new file in an application folder such as src/app/tmp/ counted.
+$script:LocalOnly = [regex]'^(?:dist|tmp|out-tsc|bazel-out|coverage)/|(?:^|/)(?:\.angular|\.nx|node_modules|__screenshots__)/|^\.claude/framework-update-backup/'
 
 # Output goes straight to stdout: a message written inside a function whose result a caller is
 # capturing would otherwise vanish into that capture.
-function Say([string]$Line) { [Console]::Out.WriteLine($Line) }
+# Written as UTF-8 through the raw stdout stream: [Console]::Out follows the console code page, and on Windows PowerShell 5.1
+# under chcp 437 an em dash in a copied statement became '-', which the next Record then refused as not found in AGENTS.md.
+# [Console]::OutputEncoding is left alone; it belongs to the user's console.
+$script:StdOut = $null
+function Say([string]$Line) {
+    if (-not $script:StdOut) {
+        $script:StdOut = New-Object IO.StreamWriter ([Console]::OpenStandardOutput()), (New-Object Text.UTF8Encoding($false))
+        $script:StdOut.AutoFlush = $true
+    }
+    $script:StdOut.WriteLine($Line)
+}
+
+# MSVCRT quoting: backslashes before a quote or the closing quote are doubled, so a root ending in '\' cannot escape it.
+function ConvertTo-ProcessArgument([string]$Value) {
+    return '"' + [regex]::Replace($Value, '(\*)("|$)', { param($m) $m.Groups[1].Value + $m.Groups[1].Value + $(if ($m.Groups[2].Value) { '\"' } else { '' }) }) + '"'
+}
 
 function Stop-With([int]$Code, [string]$Message) {
     Say $Message
@@ -44,7 +71,7 @@ function Invoke-Git([string[]]$Arguments, [byte[]]$Stdin) {
     $all = @('-C', $script:RootFull, '-c', 'core.quotePath=false') + $Arguments
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $git[0].Source
-    $startInfo.Arguments = (($all | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+    $startInfo.Arguments = (($all | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join ' ')
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardInput = $true
@@ -66,8 +93,9 @@ function Invoke-Git([string[]]$Arguments, [byte[]]$Stdin) {
         $stdoutTask = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
         $stderrTask = $process.StandardError.ReadToEndAsync()
         # Raw UTF-8 bytes: Windows PowerShell 5.1 cannot set a stdin encoding for a child process.
-        if ($Stdin) { $process.StandardInput.BaseStream.Write($Stdin, 0, $Stdin.Length) }
-        $process.StandardInput.Close()
+        # git can exit before it has read every path (one unreadable file); its stderr, not the broken pipe, says why.
+        try { if ($Stdin) { $process.StandardInput.BaseStream.Write($Stdin, 0, $Stdin.Length) } } catch [IO.IOException] { }
+        try { $process.StandardInput.Close() } catch [IO.IOException] { }
         $process.WaitForExit()
         $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
@@ -129,6 +157,8 @@ function Get-Excluded {
         [void]$excluded.Add($entry.path)
     }
     [void]$excluded.Add($script:StateRel)
+    # Record's own write-then-copy file, left behind only when a run is killed between the two.
+    [void]$excluded.Add($script:StateRel + '.tmp')
     return , $excluded
 }
 
@@ -139,11 +169,16 @@ function Get-Snapshot {
         Stop-With 2 "CANNOT EXAMINE: $script:RootFull is not inside a Git working tree."
     }
     $excluded = Get-Excluded
-    $listed = Invoke-Git @('ls-files', '-z', '--cached', '--others', '--exclude-standard') $null
-    if ($listed.Exit -ne 0) { Stop-With 2 "CANNOT EXAMINE: git ls-files failed: $($listed.Error.Trim())" }
+    $tracked = Invoke-Git @('ls-files', '-z', '--cached') $null
+    $untracked = Invoke-Git @('ls-files', '-z', '--others', '--exclude-standard') $null
+    foreach ($listed in @($tracked, $untracked)) {
+        if ($listed.Exit -ne 0) { Stop-With 2 "CANNOT EXAMINE: git ls-files failed: $($listed.Error.Trim())" }
+    }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $paths = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($path in $listed.Text.Split([char]0)) {
+    # Tracked files always count; untracked ones only outside tool output.
+    $candidates = @($tracked.Text.Split([char]0)) + @($untracked.Text.Split([char]0) | Where-Object { -not $script:LocalOnly.IsMatch($_) })
+    foreach ($path in $candidates) {
         if (-not $path -or $path.IndexOfAny([char[]]"`t`r`n") -ge 0) { continue }
         if ($excluded.Contains($path) -or -not $seen.Add($path)) { continue }
         # Skips deleted-but-tracked paths, submodule directories and dangling links.
@@ -153,16 +188,23 @@ function Get-Snapshot {
     $blobs = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
     if ($paths.Count -gt 0) {
         $pathBytes = [Text.Encoding]::UTF8.GetBytes((($paths.ToArray()) -join "`n") + "`n")
-        $hashed = Invoke-Git @('hash-object', '--stdin-paths') $pathBytes
+        # core.autocrlf=true for this call only: the clean filter then turns CRLF into LF in every text file whatever the
+        # developer's own setting, so a file Git holds with CRLF hashes the same on a machine set to false as on one set to true.
+        $hashed = Invoke-Git @('-c', 'core.autocrlf=true', 'hash-object', '--stdin-paths') $pathBytes
         $hashes = @($hashed.Text.Split([char[]]"`n", [StringSplitOptions]::RemoveEmptyEntries))
         if ($hashed.Exit -ne 0 -or $hashes.Count -ne $paths.Count) {
             Stop-With 2 "CANNOT EXAMINE: git hash-object failed: $($hashed.Error.Trim())"
         }
         for ($i = 0; $i -lt $paths.Count; $i++) { $blobs[$paths[$i]] = $hashes[$i].Trim() }
     }
-    $sorted = [string[]]@($blobs.Keys)
+    return ConvertTo-Snapshot $blobs
+}
+
+function ConvertTo-Snapshot($Blobs) {
+    # The shape Resolve-Evidence reads; Read-State builds one from a baseline's file rows.
+    $sorted = [string[]]@($Blobs.Keys)
     [Array]::Sort($sorted, [StringComparer]::Ordinal)
-    return [pscustomobject]@{ Blobs = $blobs; Sorted = $sorted; Joined = ($sorted -join "`n") }
+    return [pscustomobject]@{ Blobs = $Blobs; Sorted = $sorted; Joined = ($sorted -join "`n") }
 }
 
 function Get-Areas($Snapshot) {
@@ -188,7 +230,7 @@ function Get-ManifestRows($Snapshot, [string[]]$Selected) {
         $project = New-LeafRegex $script:Manifests[$profile].Project
         $workspace = New-LeafRegex $script:Manifests[$profile].Workspace
         foreach ($path in $Snapshot.Sorted) {
-            $leaf = $path.Substring($path.LastIndexOf('/') + 1)
+            $leaf = $path.Substring($path.LastIndexOf([char]'/') + 1)
             if ($project.IsMatch($leaf)) { $rows.Add("project`t$profile`t$path") }
             if ($workspace.IsMatch($leaf)) { $rows.Add("workspace`t$profile`t$path`t$($Snapshot.Blobs[$path])") }
         }
@@ -203,17 +245,22 @@ function Test-SafePattern([string]$Pattern) {
     return $true
 }
 
-function Resolve-Evidence($Snapshot, [string]$Pattern) {
-    # Returns the ordinally sorted non-excluded paths a glob, exact file or directory names.
+function Resolve-Evidence($Snapshot, [string]$Pattern, $Empty) {
+    # Returns the ordinally sorted non-excluded paths a glob, exact file or directory names. A zero-byte file is left out, in
+    # Record and Impact alike, and added to $Empty when the caller passes a collection.
     if ($Pattern.IndexOfAny([char[]]'*?') -ge 0) {
-        $regex = '(?m)^' + (ConvertTo-GlobRegex $Pattern) + '$'
+        $found = @([regex]::Matches($Snapshot.Joined, '(?m)^' + (ConvertTo-GlobRegex $Pattern) + '$') | ForEach-Object { $_.Value })
     } elseif ($Snapshot.Blobs.ContainsKey($Pattern)) {
-        return , @($Pattern)
+        $found = @($Pattern)
     } else {
-        $regex = '(?m)^' + [regex]::Escape($Pattern.TrimEnd('/') + '/') + '[^\n]*$'
+        $found = @([regex]::Matches($Snapshot.Joined, '(?m)^' + [regex]::Escape($Pattern.TrimEnd('/') + '/') + '[^\n]*$') | ForEach-Object { $_.Value })
     }
-    $found = @([regex]::Matches($Snapshot.Joined, $regex) | ForEach-Object { $_.Value })
-    return , $found
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($path in $found) {
+        if ($script:EmptyBlobs -notcontains $Snapshot.Blobs[$path]) { $kept.Add($path) }
+        elseif ($null -ne $Empty) { [void]$Empty.Add($path) }
+    }
+    return , $kept.ToArray()
 }
 
 function Get-HazardPaths($Snapshot) {
@@ -336,12 +383,16 @@ function Read-State {
         Projects = @{}; Workspaces = @{}; Hazards = New-PathMap
         Claims = New-Object 'System.Collections.Generic.List[object]'; ClaimsById = @{}; Lines = New-PathMap
     }
-    $schema = $false
+    # Schema 2 writes each matched file once, as a file row, and a claim's evidence as the pattern alone; schema 1, and a
+    # carried claim whose evidence no longer matches the tree, hold one evidence row per file. Both read the same way.
+    $schema = $false; $version = 0
+    $files = New-PathMap
     foreach ($line in ([IO.File]::ReadAllText($path).TrimStart([char]0xFEFF) -replace "`r", '').Split("`n")) {
         if (-not $line -or $line.StartsWith('#')) { continue }
         $f = $line.Split("`t")
         switch ($f[0]) {
-            'schema' { if ($f.Count -ne 2 -or $f[1] -ne '1') { $script:StateProblem = "$script:StateRel has an unsupported schema"; return $null }; $schema = $true }
+            'schema' { if ($f.Count -ne 2 -or ($f[1] -ne '1' -and $f[1] -ne '2')) { $script:StateProblem = "$script:StateRel has an unsupported schema"; return $null }; $schema = $true; $version = [int]$f[1] }
+            'file' { if ($version -ne 2 -or $f.Count -ne 3) { $script:StateProblem = "$script:StateRel has a malformed file row"; return $null }; $files[$f[1]] = $f[2] }
             'recorded' { $state.Recorded = $f[1] }
             'profile' { if ($script:Profiles -notcontains $f[1]) { $script:StateProblem = "$script:StateRel names an unknown profile '$($f[1])'"; return $null }; $state.Profiles.Add($f[1]) }
             'line' { if ($f.Count -ne 2) { $script:StateProblem = "$script:StateRel has a malformed line row"; return $null }; $state.Lines[$f[1]] = $true }
@@ -360,18 +411,31 @@ function Read-State {
             'claim' {
                 if ($f.Count -ne 6 -or $script:Kinds -notcontains $f[4]) { $script:StateProblem = "$script:StateRel has a malformed claim row"; return $null }
                 $claim = [pscustomobject]@{ Id = $f[1]; Profile = $f[2]; Pass = $f[3]; Kind = $f[4]; Text = $f[5]; Line = $line
-                    Evidence = New-Object 'System.Collections.Generic.List[object]'; EvidenceLines = New-Object 'System.Collections.Generic.List[string]' }
+                    Evidence = New-Object 'System.Collections.Generic.List[object]'; Rows = New-Object 'System.Collections.Generic.List[object]' }
                 $state.Claims.Add($claim); $state.ClaimsById[$f[1]] = $claim
             }
             'evidence' {
-                if ($f.Count -ne 5 -or -not $state.ClaimsById.ContainsKey($f[1])) { $script:StateProblem = "$script:StateRel has a malformed evidence row"; return $null }
-                $state.ClaimsById[$f[1]].Evidence.Add([pscustomobject]@{ Pattern = $f[2]; Path = $f[3]; Blob = $f[4] })
-                $state.ClaimsById[$f[1]].EvidenceLines.Add($line)
+                # Five fields: a recorded path and blob. Three (schema 2 only): the pattern alone, read below from the file rows.
+                $wide = $f.Count -eq 5; $narrow = $f.Count -eq 3 -and $version -eq 2
+                if (-not ($wide -or $narrow) -or -not $state.ClaimsById.ContainsKey($f[1])) { $script:StateProblem = "$script:StateRel has a malformed evidence row"; return $null }
+                $state.ClaimsById[$f[1]].Rows.Add([pscustomobject]@{ Pattern = $f[2]; Path = $(if ($wide) { $f[3] } else { $null }); Blob = $(if ($wide) { $f[4] } else { $null }) })
             }
             default { $script:StateProblem = "$script:StateRel has an unknown row '$($f[0])'"; return $null }
         }
     }
     if (-not $schema -or $state.Profiles.Count -eq 0) { $script:StateProblem = "$script:StateRel has no schema or profile rows"; return $null }
+    # A pattern's recorded set is what it resolves to among the recorded files, which hold every file any pattern matched;
+    # none, for an "no X exists" claim, is the '-' row schema 1 wrote.
+    $recorded = ConvertTo-Snapshot $files
+    $sets = New-PathMap
+    foreach ($claim in $state.Claims) {
+        foreach ($row in $claim.Rows) {
+            if ($null -ne $row.Path) { $claim.Evidence.Add($row); continue }
+            if (-not $sets.ContainsKey($row.Pattern)) { $sets[$row.Pattern] = Resolve-Evidence $recorded $row.Pattern }
+            if ($sets[$row.Pattern].Count -eq 0) { $claim.Evidence.Add([pscustomobject]@{ Pattern = $row.Pattern; Path = '-'; Blob = '-' }) }
+            foreach ($member in $sets[$row.Pattern]) { $claim.Evidence.Add([pscustomobject]@{ Pattern = $row.Pattern; Path = $member; Blob = $files[$member] }) }
+        }
+    }
     return $state
 }
 
@@ -393,6 +457,10 @@ function Invoke-Record {
     if ($selected.Count -eq 0) { $problems.Add('INVALID: profiles must list java.') }
     foreach ($profile in $selected) { if ($script:Profiles -cnotcontains $profile) { $problems.Add("INVALID: unknown profile '$profile' (expected java).") } }
     $rows = New-Object 'System.Collections.Generic.List[string]'
+    # Every file a compact evidence row's pattern matched, once however many claims share it.
+    $fileTable = New-PathMap
+    # Every zero-byte file a claim's pattern matched, named before the RECORDED line.
+    $empty = New-Object 'System.Collections.Generic.SortedSet[string]' ([StringComparer]::Ordinal)
     $ids = @{}
     $texts = New-Object 'System.Collections.Generic.List[string]'
     foreach ($claim in @($claimsInput.claims)) {
@@ -420,13 +488,16 @@ function Invoke-Record {
         $evidenceRows = New-Object 'System.Collections.Generic.List[string]'
         foreach ($pattern in $patterns) {
             if (-not (Test-SafePattern $pattern)) { $problems.Add("INVALID: claim '$label' evidence '$pattern' is not a repository-relative path or glob."); continue }
-            $found = Resolve-Evidence $snapshot $pattern
+            $emptyHere = New-Object 'System.Collections.Generic.List[string]'
+            $found = Resolve-Evidence $snapshot $pattern $emptyHere
+            foreach ($path in $emptyHere) { [void]$empty.Add($path) }
             if ($found.Count -eq 0 -and $claim.kind -ne 'absence') {
-                $problems.Add("INVALID: claim '$label' evidence '$pattern' matches no file outside the paths framework-ownership.json lists.")
+                if ($emptyHere.Count -gt 0) { $problems.Add("INVALID: claim '$label' evidence '$pattern' matches only zero-byte files, which evidence nothing.") }
+                else { $problems.Add("INVALID: claim '$label' evidence '$pattern' matches no file outside the paths framework-ownership.json lists.") }
                 continue
             }
-            if ($found.Count -eq 0) { $evidenceRows.Add("evidence`t$id`t$pattern`t-`t-") }
-            foreach ($path in $found) { $evidenceRows.Add("evidence`t$id`t$pattern`t$path`t$($snapshot.Blobs[$path])") }
+            $evidenceRows.Add("evidence`t$id`t$pattern")
+            foreach ($path in $found) { $fileTable[$path] = $snapshot.Blobs[$path] }
         }
         $rows.Add("claim`t$id`t$($claim.profile)`t$($claim.pass)`t$($claim.kind)`t$text")
         $rows.AddRange($evidenceRows)
@@ -448,12 +519,31 @@ function Invoke-Record {
             $rows.Add($old.Line)
             # A file that moved unchanged is re-pointed, unless the claim's text names what the move changed.
             $follow = Get-Followed $snapshot $moves $old
-            for ($i = 0; $i -lt $old.Evidence.Count; $i++) {
-                $row = $old.Evidence[$i]; $key = "$($row.Path)`t$($row.Blob)"
-                if ($follow.Named -or -not $follow.Moves.ContainsKey($key)) { $rows.Add($old.EvidenceLines[$i]); continue }
-                $to = $follow.Moves[$key]
-                $pattern = if ($row.Pattern -ceq $row.Path) { $to } else { $row.Pattern }
-                $rows.Add("evidence`t$($old.Id)`t$pattern`t$to`t$($row.Blob)")
+            $groups = New-PathMap
+            $order = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($row in $old.Evidence) {
+                $key = "$($row.Path)`t$($row.Blob)"
+                if (-not $follow.Named -and $follow.Moves.ContainsKey($key)) {
+                    $to = $follow.Moves[$key]
+                    $row = [pscustomobject]@{ Pattern = $(if ($row.Pattern -ceq $row.Path) { $to } else { $row.Pattern }); Path = $to; Blob = $row.Blob }
+                }
+                if (-not $groups.ContainsKey($row.Pattern)) { $groups[$row.Pattern] = New-Object 'System.Collections.Generic.List[object]'; $order.Add($row.Pattern) }
+                $groups[$row.Pattern].Add($row)
+            }
+            # A pattern whose recorded files are exactly what the tree now holds is written as the pattern alone. One whose files
+            # differ keeps its recorded hashes, so carrying a claim forward never marks it verified.
+            foreach ($pattern in $order) {
+                $was = New-PathMap
+                foreach ($row in $groups[$pattern]) { if ($row.Blob -ne '-') { $was[$row.Path] = $row.Blob } }
+                $now = Resolve-Evidence $snapshot $pattern $empty
+                $same = $was.Count -eq $now.Count
+                foreach ($path in $now) { if ($same -and (-not $was.ContainsKey($path) -or $was[$path] -cne $snapshot.Blobs[$path])) { $same = $false } }
+                if (-not $same) {
+                    foreach ($row in $groups[$pattern]) { $rows.Add("evidence`t$($old.Id)`t$($row.Pattern)`t$($row.Path)`t$($row.Blob)") }
+                    continue
+                }
+                $rows.Add("evidence`t$($old.Id)`t$pattern")
+                foreach ($path in $now) { $fileTable[$path] = $snapshot.Blobs[$path] }
             }
             $texts.Add($old.Text)
             $carried++
@@ -468,8 +558,8 @@ function Invoke-Record {
     [Array]::Sort($areaKeys, [StringComparer]::Ordinal)
     $out = New-Object 'System.Collections.Generic.List[string]'
     $out.Add('# ai-tech-lead rebootstrap baseline. Written by scripts/bootstrap-baseline.ps1 -Mode Record; do not edit by hand.')
-    $out.Add("schema`t1")
-    $out.Add("recorded`t$([DateTime]::UtcNow.ToString('yyyy-MM-dd'))")
+    $out.Add("schema`t2")
+    $out.Add("recorded`t$([DateTime]::UtcNow.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture))")
     foreach ($profile in $selected) { $out.Add("profile`t$profile") }
     $lineKeys = [string[]]@($agents.Lines.Keys)
     [Array]::Sort($lineKeys, [StringComparer]::Ordinal)
@@ -480,6 +570,9 @@ function Invoke-Record {
     $hazardKeys = [string[]]@($hazards.Keys)
     [Array]::Sort($hazardKeys, [StringComparer]::Ordinal)
     foreach ($path in $hazardKeys) { $out.Add("hazard`t$path`t$($hazards[$path])") }
+    $fileKeys = [string[]]@($fileTable.Keys)
+    [Array]::Sort($fileKeys, [StringComparer]::Ordinal)
+    foreach ($path in $fileKeys) { $out.Add("file`t$path`t$($fileTable[$path])") }
     $out.AddRange($rows)
     $target = Join-Path $script:RootFull $script:StateRel
     [IO.Directory]::CreateDirectory((Split-Path $target -Parent)) | Out-Null
@@ -490,6 +583,7 @@ function Invoke-Record {
     [IO.File]::Delete($temp)
     # In full, not excerpted, so the text can be copied into a claim.
     foreach ($statement in $unclaimed) { Say "UNCLAIMED $statement" }
+    foreach ($path in $empty) { Say "EMPTY $path" }
     Say "RECORDED claims=$($ids.Count) carried=$carried unclaimed=$($unclaimed.Count) profiles=$($selected -join ',')"
     Say "WROTE $script:StateRel"
     exit 0
@@ -604,7 +698,9 @@ function Invoke-Impact {
 }
 
 if (-not (Test-Path -LiteralPath $Root -PathType Container)) { Stop-With 2 "CANNOT EXAMINE: root '$Root' is not a directory." }
-$script:RootFull = (Resolve-Path -LiteralPath $Root).Path
+# ProviderPath drops the provider prefix a UNC root carries; a trailing separator is trimmed (a drive root keeps its one).
+$script:RootFull = (Resolve-Path -LiteralPath $Root).ProviderPath
+if ($script:RootFull.Length -gt 3) { $script:RootFull = $script:RootFull.TrimEnd('\', '/') }
 $script:StateProblem = ''
 # exit is not an exception, so this catch sees only failures; they must not read as INVALID (1).
 try {

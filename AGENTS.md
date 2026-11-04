@@ -1,8 +1,8 @@
 <!--
 ai-tech-lead-framework
   template: java
-  version: 0.91.0
-  applied: 2026-10-01
+  version: 0.98.4
+  applied: 2026-11-04
   After a framework update, copy these fields from .claude/framework-version.json.
 -->
 # [Project Name]
@@ -40,7 +40,7 @@ Evidence-backed dependency/data-flow diagram, when applicable.
 
 <!-- BOOTSTRAP_PENDING: run /bootstrap to replace this entire section with conventions observed in the actual codebase. -->
 <!-- Until /bootstrap, use applicable docs/defaults.md blocks only; the profile proves nothing. -->
-<!-- Each convention: the rule, then 1-2 sentence rationale. -->
+<!-- Each convention: one line, the rule and its reason. -->
 
 _Not yet populated. Until you run `/bootstrap`, the greenfield defaults in [docs/defaults.md](./docs/defaults.md) apply. After bootstrap, this section becomes the authoritative source._
 
@@ -64,18 +64,15 @@ When a task matches a skill below, invoke that skill with your skill tool before
 Skills are a delivery-profile superset, not evidence that they apply. Use only when repository
 evidence satisfies the gate:
 
-- `add-endpoint` — add a new HTTP API endpoint end-to-end (domain → service → DTO → validation → controller → integration test)
-- `add-entity` — add a new JPA entity with its repository and migration review
-- `register-service` — register a new Spring bean (or the project's evidenced composition) with the right scope
 - `add-tests` — add unit/integration tests following the repo's existing test framework, fixtures, and naming
 - `perf` — scan a file, directory, or the whole repo for ~50 performance anti-patterns; produces tiered findings (Critical / Moderate / Info) with file locations and TECH_DEBT.md integration
-- `dependency-audit` — scan for vulnerable/deprecated/outdated Maven or Gradle dependencies and set up automated dependency scanning (Dependabot or Renovate)
+- `dependency-audit` — scan for vulnerable/deprecated/outdated Maven or Gradle dependencies, set up automated scanning, or move to a newer JDK or Spring Boot major
 - `create-adr` — record a significant architecture decision in Architecture Decisions
 - `remember-for-team` — draft a team wiki entry (gotcha/context/recipe/failed-approach) for PR review
 - `enforce-architecture` — wire the deterministic DIP/layering CI gate (ArchUnit)
 - `enforce-standards` — make compiler warnings, skipped tests, and static-analysis findings build-breaking (`-Xlint:all -Werror` + Checkstyle/PMD/SpotBugs `failOnViolation`)
 
-`/bootstrap` adds project-specific skills under `.claude/skills/`, the shared canonical location for Claude Code and supported GitHub Copilot skill surfaces, grounding instance-shaped recipes in a real repo exemplar. A legacy `.github/skills/` tree has higher Copilot priority and must be migrated here before framework checks pass.
+`/bootstrap` drafts a project skill under `.claude/skills/`, the shared canonical location for Claude Code and supported GitHub Copilot skill surfaces, for an operation this repository repeats at least three times; add its line here once the team approves the draft.
 
 **Registers**: [TECH_DEBT.md](./TECH_DEBT.md) tracks delivery debt. [SECURITY_FINDINGS.md](./SECURITY_FINDINGS.md) tracks security findings separately with remediation SLAs (Critical = 7 days, High = 30 days). Do not merge them — audit teams treat these differently. AI-assisted file changes are appended to [.claude/ai-audit.log](./.claude/ai-audit.log) automatically by the PostToolUse hook.
 

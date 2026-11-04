@@ -1,7 +1,7 @@
 ﻿# post-write.ps1 surface routing and self-filter behavior.
 if (-not (Get-Command Reset-Tests -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '_HookHarness.ps1') }
 $hooks = (Resolve-Path (Join-Path $PSScriptRoot '..\..\.claude\hooks')).Path
-$postWrite = Join-Path $hooks 'post-write.ps1'
+. (Join-Path $PSScriptRoot 'fixtures\guard-patch-cases.ps1')
 Reset-Tests
 
 $cases = @(
@@ -12,6 +12,10 @@ Assert ($cases.Count -gt 0) 'post-write routing case table is empty'
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('pwroute-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+# The hook finds its repository from its own path, so each case runs a copy installed in its fixture
+# (with guard.ps1, whose patch split it loads for apply_patch).
+$postWrite = Copy-HookInto (Join-Path $hooks 'post-write.ps1') $tmp
+$null = Copy-HookInto (Join-Path $hooks 'guard.ps1') $tmp
 # The hook bails before any build when no JDK is visible; every world below names one.
 $oldJavaHome = $env:JAVA_HOME
 $env:JAVA_HOME = $tmp
@@ -45,7 +49,7 @@ try {
     }
 
     It 'a Java file with no Maven or Gradle build above it never invokes a build tool' {
-        foreach ($artifact in 'pom.xml','build.gradle','settings.gradle','Probe.java','fail-bin','bin','.claude') {
+        foreach ($artifact in 'pom.xml','build.gradle','settings.gradle','Probe.java','fail-bin','bin','.claude/.state') {
             Remove-Item -LiteralPath (Join-Path $tmp $artifact) -Recurse -Force -ErrorAction SilentlyContinue
         }
         $bin = Join-Path $tmp 'bin'; $sentinel = Join-Path $tmp 'tool-invoked'
@@ -68,7 +72,7 @@ try {
     }
 
     It 'no visible JDK means no build is attempted' {
-        Remove-Item -LiteralPath (Join-Path $tmp '.claude') -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $tmp '.claude/.state') -Recurse -Force -ErrorAction SilentlyContinue
         [IO.File]::WriteAllText((Join-Path $tmp 'pom.xml'), '<project />')
         [IO.File]::WriteAllText((Join-Path $tmp 'Probe.java'), 'class Probe {}')
         $bin = Join-Path $tmp 'bin'; $sentinel = Join-Path $tmp 'tool-invoked'
@@ -95,14 +99,14 @@ try {
     if ($hookText.Contains('## mvn test-compile failed')) { $worlds += @{ Name = 'maven'; Shim = 'mvn.cmd'; Wrapper = 'mvnw.cmd'; Build = 'pom.xml'; BuildText = '<project />'; Offline = "[ERROR] Failed to execute goal on project app: Could not resolve dependencies: Cannot access central (https://repo.maven.apache.org/maven2) in offline mode and the artifact org.example:lib:jar:1.0 has not been downloaded from it before." } }
     if ($hookText.Contains('## gradle testClasses failed')) { $worlds += @{ Name = 'gradle'; Shim = 'gradle.bat'; Wrapper = 'gradlew.bat'; Build = 'build.gradle'; BuildText = "plugins { id 'java' }"; Offline = "Could not resolve all files for configuration ':compileClasspath'. No cached version of org.example:lib:1.0 available for offline mode." } }
     Assert ($worlds.Count -gt 0) 'post-write carries neither a Maven test-compile nor a Gradle testClasses branch'
-    function Reset-BuildWorld($World, [string]$ShimBody) {
-        foreach ($artifact in 'pom.xml','build.gradle','settings.gradle','mvnw.cmd','gradlew.bat','svc','bin','shim','fail-bin','.claude','Probe.java') {
-            Remove-Item -LiteralPath (Join-Path $tmp $artifact) -Recurse -Force -ErrorAction SilentlyContinue
+    function Reset-BuildWorld($World, [string]$ShimBody, [string]$Root = $tmp) {
+        foreach ($artifact in 'pom.xml','build.gradle','settings.gradle','mvnw.cmd','gradlew.bat','svc','bin','shim','fail-bin','.claude/.state','Probe.java') {
+            Remove-Item -LiteralPath (Join-Path $Root $artifact) -Recurse -Force -ErrorAction SilentlyContinue
         }
-        New-Item -ItemType Directory -Path (Join-Path $tmp 'shim') -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $tmp $World.Build), $World.BuildText)
-        [IO.File]::WriteAllText((Join-Path $tmp 'Probe.java'), 'class Probe {}')
-        [IO.File]::WriteAllText((Join-Path $tmp "shim/$($World.Shim)"), $ShimBody)
+        New-Item -ItemType Directory -Path (Join-Path $Root 'shim') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $Root $World.Build), $World.BuildText)
+        [IO.File]::WriteAllText((Join-Path $Root 'Probe.java'), 'class Probe {}')
+        [IO.File]::WriteAllText((Join-Path $Root "shim/$($World.Shim)"), $ShimBody)
         return '{"tool_name":"Write","tool_input":{"file_path":"Probe.java","content":"class Probe {}"}}'
     }
 
@@ -121,6 +125,48 @@ try {
                 $runs = if (Test-Path -LiteralPath $counter) { @(Get-Content -LiteralPath $counter).Count } else { 0 }
                 Assert ($runs -eq 1) "$($world.Name): expected exactly one run across two writes inside the window, got $runs"
             } finally { $env:PATH = $oldPath; $env:POSTWRITE_COUNTER = $oldCounter }
+        }
+    }
+
+    # The hook runs from the repository that holds it, wherever the host starts it (a sandboxed host may start
+    # it at the drive root), and names every path literally: a folder name such as 'Dev [App]' is a wildcard
+    # pattern to a non-literal Test-Path or Get-Command, which then finds no wrapper and builds nothing. Either
+    # way one build runs per throttle window and its state stays in that repository. In the bracketed repository
+    # the build runs through the project's own wrapper, which the hook names by its full path.
+    foreach ($place in 'another folder', 'a folder named with brackets') {
+        It "a write runs one build per throttle window and keeps its state in its repository, started from $place" {
+            foreach ($world in $worlds) {
+                $repo = Join-Path $tmp $(if ($place -eq 'another folder') { 'placed-repo' } else { 'Dev [App]' })
+                $elsewhere = Join-Path $tmp 'elsewhere'
+                $shimDir = Join-Path $tmp 'placed-shim'
+                $counter = Join-Path $tmp 'build-count'
+                Remove-Item -LiteralPath $repo, $elsewhere, $shimDir, $counter -Recurse -Force -ErrorAction SilentlyContinue
+                foreach ($folder in $elsewhere, $shimDir) { [void][IO.Directory]::CreateDirectory($folder) }
+                $hook = Copy-HookInto (Join-Path $hooks 'post-write.ps1') $repo
+                $shimBody = "@echo run>> `"%POSTWRITE_COUNTER%`"`r`n@exit /b 0`r`n"
+                $null = Reset-BuildWorld $world $shimBody $repo
+                if ($place -eq 'another folder') { [IO.File]::WriteAllText((Join-Path $shimDir $world.Shim), $shimBody) }
+                else { [IO.File]::WriteAllText((Join-Path $repo $world.Wrapper), $shimBody) }
+                $writeEvent = @{ tool_name = 'Write'; tool_input = @{ file_path = [IO.Path]::GetFullPath((Join-Path $repo 'Probe.java')); content = 'probe' } } | ConvertTo-Json -Compress
+                # Windows PowerShell 5.1's Start-Process cannot launch from a bracketed location, so the
+                # bracketed repository is reached from the folder above it.
+                $start = if ($place -eq 'another folder') { $elsewhere } else { $tmp }
+                $oldPath = $env:PATH; $oldCounter = $env:POSTWRITE_COUNTER
+                Push-Location -LiteralPath $start
+                try {
+                    $env:PATH = $shimDir + [IO.Path]::PathSeparator + $oldPath
+                    $env:POSTWRITE_COUNTER = $counter
+                    foreach ($attempt in 1, 2) {
+                        $result = Invoke-Hook $hook $writeEvent
+                        Assert ((Get-Decision $result) -eq 'ALLOW') "$($world.Name): write $attempt was not allowed: exit $($result.Exit), stderr $($result.Err.Trim())"
+                    }
+                    $runs = if (Test-Path -LiteralPath $counter) { @(Get-Content -LiteralPath $counter).Count } else { 0 }
+                    Assert ($runs -eq 1) "$($world.Name): expected exactly one build across two writes inside the window, got $runs"
+                    $state = @(Get-ChildItem -LiteralPath (Join-Path $repo '.claude\.state') -Filter 'last-*' -File -ErrorAction SilentlyContinue)
+                    Assert ($state.Count -gt 0) "$($world.Name): no throttle stamp in the repository's .claude\.state"
+                    Assert (-not (Test-Path -LiteralPath (Join-Path $elsewhere '.claude'))) "$($world.Name): the hook wrote .claude into the folder it was started from"
+                } finally { Pop-Location; $env:PATH = $oldPath; $env:POSTWRITE_COUNTER = $oldCounter }
+            }
         }
     }
 
@@ -221,8 +267,6 @@ try {
         Assert ((($command -split '\s+')[0]) -ceq $expectedInterpreter) "$registrationRelative registers '$((($command -split '\s+')[0]))', not '$expectedInterpreter'; this leg would relaunch the other PowerShell host"
         foreach ($world in $worlds) {
             $writeEvent = Reset-BuildWorld $world "@echo simulated build failure 1>&2`r`n@exit /b 1`r`n"
-            New-Item -ItemType Directory -Path (Join-Path $tmp '.claude/hooks') -Force | Out-Null
-            Copy-Item -LiteralPath $postWrite -Destination (Join-Path $tmp '.claude/hooks/post-write.ps1') -Force
             $oldPath = $env:PATH
             try {
                 $env:PATH = (Join-Path $tmp 'shim') + [IO.Path]::PathSeparator + $oldPath
@@ -230,6 +274,91 @@ try {
                 Assert ($result.Exit -eq 2) "$($world.Name): failing build exited $($result.Exit) through the outer -Command shell, not 2; the host reads anything but 2 as a non-blocking error and the agent is never told. stderr: $($result.Err.Trim())"
                 Assert ($result.Err -match 'fix before continuing') "$($world.Name): the outer -Command shell lost the failure report on stderr: $($result.Err.Trim())"
             } finally { $env:PATH = $oldPath }
+        }
+    }
+
+    # The agents send the event as UTF-8. Read through [Console]::In it was decoded with the console's input code
+    # page, so on code page 437 (850, 1252) a file under a folder named with a u-umlaut arrived as a path that does
+    # not exist, the walk found no build, and a broken build passed unreported. The harness feeds UTF-8, so this is
+    # red on a console whose code page is not 65001 and green on one that is.
+    It 'a write under a folder with a non-ASCII name is still built (both surfaces)' {
+        $folder = "M$([char]0xFC)ller"
+        foreach ($world in $worlds) {
+            $null = Reset-BuildWorld $world "@echo simulated build failure 1>&2`r`n@exit /b 1`r`n"
+            $probe = "$folder/Probe.java"
+            Remove-Item -LiteralPath (Join-Path $tmp $folder) -Recurse -Force -ErrorAction SilentlyContinue
+            [void][IO.Directory]::CreateDirectory((Join-Path $tmp $folder))
+            [IO.File]::WriteAllText((Join-Path $tmp $probe), 'class Probe {}')
+            $oldPath = $env:PATH
+            try {
+                $env:PATH = (Join-Path $tmp 'shim') + [IO.Path]::PathSeparator + $oldPath
+                Remove-Item -LiteralPath (Join-Path $tmp '.claude/.state') -Recurse -Force -ErrorAction SilentlyContinue
+                $claude = Invoke-Hook $postWrite ('{"tool_name":"Write","tool_input":{"file_path":"' + $probe + '","content":"probe"}}')
+                Assert ($claude.Exit -eq 2 -and $claude.Err -match 'fix before continuing') "$($world.Name) Claude, $($probe): expected exit 2 with the failure on stderr, got exit $($claude.Exit), stderr: $($claude.Err.Trim())"
+                Remove-Item -LiteralPath (Join-Path $tmp '.claude/.state') -Recurse -Force -ErrorAction SilentlyContinue
+                $copilot = Invoke-Hook $postWrite ('{"toolName":"create","toolArgs":{"path":"' + $probe + '","file_text":"probe"}}')
+                Assert ($copilot.Exit -eq 0 -and $copilot.Out -match '"additionalContext"' -and $copilot.Out -match 'fix before continuing') "$($world.Name) Copilot, $($probe): expected exit 0 with the failure as additionalContext, got exit $($copilot.Exit), stdout: $($copilot.Out.Trim())"
+            } finally {
+                $env:PATH = $oldPath
+                Remove-Item -LiteralPath (Join-Path $tmp $folder) -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # apply_patch, in the envelopes Copilot CLI 1.0.95 sent its two hook files (fixtures/guard-patch-cases.ps1):
+    # toolName apply_patch from .github/hooks/hooks.json gets the additionalContext JSON, tool_name Edit from
+    # .claude/settings.json the exit 2. The patch's first file is one the build does not read, so the built file
+    # must come from its second section.
+    foreach ($shape in 'hooks.json', '.claude/settings.json') {
+        It "an apply_patch write with a failing build is reported ($shape)" {
+            foreach ($world in $worlds) {
+                $null = Reset-BuildWorld $world "@echo simulated build failure 1>&2`r`n@exit /b 1`r`n"
+                $patch = "*** Begin Patch`n*** Add File: notes.txt`n+hello`n*** Update File: Probe.java`n@@`n-class Probe {}`n+class Probe { }`n*** End Patch`n"
+                $oldPath = $env:PATH
+                try {
+                    $env:PATH = (Join-Path $tmp 'shim') + [IO.Path]::PathSeparator + $oldPath
+                    $result = Invoke-Hook $postWrite (New-PatchEvent $shape $patch)
+                    if ($shape -eq 'hooks.json') {
+                        Assert ($result.Exit -eq 0 -and $result.Out -match '"additionalContext"' -and $result.Out -match 'fix before continuing') "$($world.Name): expected exit 0 with the failure as additionalContext, got exit $($result.Exit), stdout: $($result.Out.Trim())"
+                    } else {
+                        Assert ($result.Exit -eq 2 -and $result.Err -match 'fix before continuing') "$($world.Name): expected exit 2 with the failure on stderr, got exit $($result.Exit), stderr: $($result.Err.Trim())"
+                    }
+                } finally { $env:PATH = $oldPath }
+            }
+        }
+    }
+
+    # The repository is the folder that holds the hook. A pom.xml, Maven wrapper or Gradle settings file in a folder
+    # above it belongs to something else: every walk from the written file stops at the repository root, so the
+    # repository's own module is built from its own folder, not through an umbrella build above it.
+    It 'a build walk stops at the repository root, so an umbrella build above it is never used' {
+        $outerRoot = Join-Path $tmp 'umbrella'
+        foreach ($world in $worlds) {
+            Remove-Item -LiteralPath $outerRoot -Recurse -Force -ErrorAction SilentlyContinue
+            $repo = Join-Path $outerRoot 'shop'
+            foreach ($folder in (Join-Path $outerRoot 'shim'), (Join-Path $outerRoot '.mvn'), (Join-Path $repo 'svc/src/main/java')) { [void][IO.Directory]::CreateDirectory($folder) }
+            # Above the repository: an aggregator POM with .mvn and a Maven wrapper, and a Gradle settings file with a wrapper.
+            [IO.File]::WriteAllText((Join-Path $outerRoot 'pom.xml'), '<project />')
+            [IO.File]::WriteAllText((Join-Path $outerRoot 'settings.gradle'), "include 'shop:svc'")
+            $argsFile = Join-Path $outerRoot 'build-args'
+            $shimBody = "@echo %CD% %*> `"%POSTWRITE_ARGS%`"`r`n@echo simulated build failure 1>&2`r`n@exit /b 1`r`n"
+            foreach ($wrapper in 'mvnw.cmd', 'gradlew.bat') { [IO.File]::WriteAllText((Join-Path $outerRoot $wrapper), $shimBody) }
+            [IO.File]::WriteAllText((Join-Path $outerRoot "shim/$($world.Shim)"), $shimBody)
+            [IO.File]::WriteAllText((Join-Path $repo "svc/$($world.Build)"), $world.BuildText)
+            [IO.File]::WriteAllText((Join-Path $repo 'svc/src/main/java/Probe.java'), 'class Probe {}')
+            $hook = Copy-HookInto (Join-Path $hooks 'post-write.ps1') $repo
+            $oldPath = $env:PATH; $oldArgs = $env:POSTWRITE_ARGS
+            try {
+                $env:PATH = (Join-Path $outerRoot 'shim') + [IO.Path]::PathSeparator + $oldPath
+                $env:POSTWRITE_ARGS = $argsFile
+                $writeEvent = @{ tool_name = 'Edit'; tool_input = @{ file_path = (Join-Path $repo 'svc\src\main\java\Probe.java'); old_string = 'Probe'; new_string = 'Probe2' } } | ConvertTo-Json -Compress
+                $result = Invoke-Hook $hook $writeEvent
+                $ran = if (Test-Path -LiteralPath $argsFile) { [IO.File]::ReadAllText($argsFile).Trim() } else { '' }
+                $svc = Join-Path $repo 'svc'
+                Assert ($ran.StartsWith($svc + ' ', [StringComparison]::OrdinalIgnoreCase)) "$($world.Name): the build did not run in the repository's own module ($svc): $ran"
+                Assert ($ran -notmatch '"-pl"') "$($world.Name): the build went through a reactor above the repository: $ran"
+                Assert ($result.Exit -eq 2) "$($world.Name): the failing build of the repository's module was not reported: exit $($result.Exit), stderr $($result.Err.Trim())"
+            } finally { $env:PATH = $oldPath; $env:POSTWRITE_ARGS = $oldArgs }
         }
     }
 } finally {

@@ -3,139 +3,386 @@
 # Claude-shaped writes emit exit 2 plus a reason on stderr. Other write shapes emit a documented
 # Copilot-compatible permissionDecision JSON deny on stdout (exit 0). Whether a client fires this
 # hook or honors its output is capability-specific; see docs/enforcement-surfaces.md.
-# Allow = exit 0. Degrades safe on parse failure (except high-confidence secrets, which fail closed).
-# Scope: the scanned text is the write payload -- a whole file's content, or an edit's replacement
-# text -- never the file that edit produces. A value whose key sits in the surrounding line, and a
-# secret split across two edits, are therefore not seen. Stated as a limit in
-# docs/enforcement-surfaces.md rather than fixed: scanning the pre-edit file alongside the new text
-# refuses the edit that REMOVES a leaked key, and reconstructing the post-edit file needs edit
-# semantics this hook cannot know for the file-write tools it accepts by shape alone.
+# Allow = exit 0. Degrades safe on parse failure (except high-confidence secrets, which fail closed,
+# and an apply_patch call the guard cannot read, which it blocks).
+# Scope: the scanned text is the write payload -- a whole file's content, an edit's replacement
+# text, or the lines a patch adds to each file -- never the file that edit produces. A value whose
+# key sits in the surrounding line, and a secret split across two edits, are therefore not seen.
+# Stated as a limit in docs/enforcement-surfaces.md rather than fixed: scanning the pre-edit file
+# alongside the new text refuses the edit that REMOVES a leaked key, and reconstructing the
+# post-edit file needs edit semantics this hook cannot know for the file-write tools it accepts by
+# shape alone.
 $ErrorActionPreference = 'SilentlyContinue'
+# Case-insensitive patterns fold case culture-invariantly ($ci) and string comparisons are ordinal:
+# under tr-TR the current culture folds 'I' to a dotless i (U+0131), so a culture-following (?i)
+# api[_-]?key missed API_KEY and let its literal through. -match and inline (?i) follow the culture. The invariant
+# fold does not equate i with what tr-TR makes of it, a dotted capital I (U+0130) upper-cased or a dotless i (U+0131)
+# lower-cased, so a credential key name spells each i as [i\u0130\u0131].
+$ci = [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
+$ordinal = [StringComparison]::Ordinal
+$ordinalIgnoreCase = [StringComparison]::OrdinalIgnoreCase
 
-$raw = [Console]::In.ReadToEnd()
+# The agents send UTF-8. [Console]::In decodes with the console's input code page (437, 850, 1252), which turns
+# a non-ASCII path or a no-break space in the text into other characters, so the stream is read as UTF-8 here
+# (not by setting [Console]::InputEncoding, which would change the user's console).
+$stdin = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))
+$raw = $stdin.ReadToEnd()
 if (-not $raw) { exit 0 }
 try { $d = $raw | ConvertFrom-Json } catch { exit 0 }
 
 $tool = $d.tool_name; if (-not $tool) { $tool = $d.toolName }
+$emptyTool = $tool -is [string] -and $tool.Length -eq 0   # a missing ($null) tool name is not the empty one
 $ti = $d.tool_input
 $ta = $d.toolArgs
+$taText = $ta
 if ($ta -is [string]) { try { $ta = $ta | ConvertFrom-Json } catch { $ta = $null } }
 
 # Field names vary by surface: Claude (file_path/content/new_string), Copilot CLI (filePath/
 # newString), and VS Code agent mode's text-editor tools (path + file_text on `create`, new_str
 # on `str_replace`/`insert`) -- Task 0 confirmed the VS Code shapes, so they are covered here.
+# Claude Code's NotebookEdit (2.1.312) sends notebook_path and the cell's new_source; a delete
+# writes no source, so its new_source is not read.
 $fp = $null
-foreach ($v in @($ti.file_path, $ti.filePath, $ti.path, $ta.filePath, $ta.file_path, $ta.path)) { if ($v) { $fp = $v; break } }
-$parts = @($ti.content, $ti.new_string, $ti.newString, $ti.file_text, $ti.new_str, $ti.text,
+foreach ($v in @($ti.file_path, $ti.filePath, $ti.path, $ti.notebook_path, $ta.filePath, $ta.file_path, $ta.path)) { if ($v) { $fp = $v; break } }
+$cellSource = if (-not [string]::Equals([string]$ti.edit_mode, 'delete', $ordinalIgnoreCase)) { $ti.new_source }
+$parts = @($ti.content, $ti.new_string, $ti.newString, $ti.file_text, $ti.new_str, $ti.text, $cellSource,
            $ta.content, $ta.new_string, $ta.newString, $ta.file_text, $ta.new_str, $ta.text) | Where-Object { $_ }
 $content = ($parts -join "`n")
 
-# Gate on whether this is an inspectable write, independent of surface: Claude sends
-# Write/Edit (PascalCase), Copilot CLI sends edit/create (lowercase), VS Code agent mode
-# sends camelCase tool names we can't fully enumerate -- so also accept any tool that
-# carries a file path + content (the real signal). $fp/$content were extracted above.
-$knownWrite = (@('Write','Edit','edit','create') -contains $tool) -or ($tool -eq '')
-if (-not ($knownWrite -or ($fp -and $content))) { exit 0 }
-if (-not $content) { exit 0 }
+# Emit a block response by detected input shape. PascalCase Edit/Write/NotebookEdit (and the ambiguous
+# empty tool) emit the Claude-shaped signal: reason on stderr plus exit 2. Other shapes emit a documented
+# Copilot-compatible superset deny: top-level `permissionDecision` plus the same decision nested in
+# `hookSpecificOutput`. These emitted shapes and registration do not prove that a client fired the
+# hook or honored the denial; client behavior is capability-specific. See
+# docs/enforcement-surfaces.md.
+function Exit-Blocked([string]$Message) {
+    if ([string]::Equals($tool, 'Edit', $ordinal) -or [string]::Equals($tool, 'Write', $ordinal) -or
+        [string]::Equals($tool, 'NotebookEdit', $ordinal) -or $emptyTool) {
+        [Console]::Error.WriteLine($Message)
+        exit 2
+    }
+    [ordered]@{
+        permissionDecision       = 'deny'
+        permissionDecisionReason = $Message
+        hookSpecificOutput       = [ordered]@{ permissionDecision = 'deny'; permissionDecisionReason = $Message }
+    } | ConvertTo-Json -Compress -Depth 6
+    exit 0
+}
 
-$reasons = @()
+# apply_patch, the file tool GPT models use on Copilot CLI and in VS Code, carries one V4A patch:
+# '*** Begin Patch', then sections '*** Add File: <path>', '*** Update File: <path>' (optionally
+# moved by '*** Move to: <path>') and '*** Delete File: <path>', then '*** End Patch'. Copilot CLI
+# 1.0.95 and the runtime VS Code 1.139.1 bundles send it as a raw string, in toolArgs to
+# .github/hooks/hooks.json (toolName apply_patch) and in tool_input to .claude/settings.json
+# (tool_name Edit); the CLI also accepts an object whose string `input` carries it, the shape VS
+# Code's Local harness sends. Each section's added lines are checked as a write to its path, and to
+# its new path when it moves. An apply_patch call the guard cannot read, or one with more sections
+# than it checks within its time limit, is blocked rather than passed.
+$maxPatchSections = 200
+$patchText = $null
+foreach ($v in @($ta.input, $ti.input, $ta, $ti)) { if ($v -is [string]) { $patchText = $v; break } }
+if ($null -eq $patchText -and $taText -is [string] -and $null -eq $ta) { $patchText = $taText }
+$namedPatch = [string]::Equals($tool, 'apply_patch', $ordinalIgnoreCase)
+$isPatch = $namedPatch -or (-not ($fp -or $content) -and [regex]::IsMatch([string]$patchText, '\*\*\* (?:Add|Update|Delete) File:', $ci))
+
+# Read line by line and never more strictly than the hosts' parsers: a '+' line, and any line that
+# is not patch syntax at all (a host rejects such a patch, or may read it as added, so checking it
+# costs nothing), belongs to the section above it. Removed ('-') and context (' ') lines, '@@'
+# anchors and the patch markers are not new content, and inside an update an indented header is a
+# context line to both hosts. Comparisons are ordinal: a culture-aware StartsWith skips ignorable
+# characters such as a soft hyphen. Returns $null past $Max sections.
+function Get-PatchSections([string]$Patch, [int]$Max) {
+    # Self-contained: audit-trail.ps1 and post-write.ps1 load this function alone from this file.
+    $ordinal = [StringComparison]::Ordinal
+    $ci = [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $sections = New-Object System.Collections.Generic.List[object]
+    $current = [pscustomobject]@{ Kind = ''; Paths = New-Object System.Collections.Generic.List[string]; Moved = $false; Lines = New-Object System.Collections.Generic.List[string] }
+    $sections.Add($current)
+    # Lines end at LF only, as both hosts split them; a lone CR stays inside its line.
+    foreach ($line in ($Patch -split '\r?\n')) {
+        $marker = $line.Trim()
+        if (($header = [regex]::Match($marker, '^\*\*\* (Add|Update|Delete) File:\s*(.+)$', $ci)).Success -and
+            -not ([string]::Equals($current.Kind, 'update', $ordinal) -and [char]::IsWhiteSpace($line, 0))) {
+            if ($sections.Count -gt $Max) { return $null }
+            $current = [pscustomobject]@{ Kind = $header.Groups[1].Value.ToLowerInvariant(); Paths = New-Object System.Collections.Generic.List[string]; Moved = $false; Lines = New-Object System.Collections.Generic.List[string] }
+            $current.Paths.Add($header.Groups[2].Value.Trim())
+            $sections.Add($current)
+        } elseif (($move = [regex]::Match($marker, '^\*\*\* Move to:\s*(.+)$', $ci)).Success -and $current.Paths.Count -gt 0 -and -not $current.Moved) {
+            $current.Paths.Add($move.Groups[1].Value.Trim())
+            $current.Moved = $true
+        } elseif ($line.StartsWith('+', $ordinal)) {
+            $current.Lines.Add($line.Substring(1))
+        } elseif ($line.Length -gt 0 -and -not $line.StartsWith('-', $ordinal) -and -not $line.StartsWith(' ', $ordinal) -and
+                  -not $line.StartsWith('@@', $ordinal) -and -not [regex]::IsMatch($marker, '^\*\*\* (?:Begin Patch|End Patch|End of File)$', $ci)) {
+            $current.Lines.Add($line)
+        }
+    }
+    return ,$sections
+}
+
+if ($isPatch) {
+    $sections = Get-PatchSections ([string]$patchText) $maxPatchSections
+    if ($null -eq $sections) {
+        Exit-Blocked "Blocked write to every file in this apply_patch call: it has more than $maxPatchSections file sections, more than the write guard checks in one call, so it checked none of them. Split it into patches of at most $maxPatchSections files."
+    }
+    if (-not ($sections | Where-Object { $_.Paths.Count -gt 0 })) {
+        if (-not $namedPatch) { exit 0 }
+        Exit-Blocked "Blocked write to every file in this apply_patch call: the write guard cannot read it as a patch (no '*** Add File:', '*** Update File:' or '*** Delete File:' line), so it checked none of it. Send the change as one patch: '*** Begin Patch', the file sections, then '*** End Patch'."
+    }
+    $writes = @(foreach ($section in $sections) {
+        if ($section.Lines.Count -eq 0) { continue }
+        $text = $section.Lines -join "`n"
+        if ($section.Paths.Count -eq 0) { [pscustomobject]@{ Path = $null; Content = $text } }
+        foreach ($path in $section.Paths) { [pscustomobject]@{ Path = $path; Content = $text } }
+    })
+} else {
+    # Gate on whether this is an inspectable write, independent of surface: Claude sends
+    # Write/Edit (PascalCase), Copilot CLI sends edit/create (lowercase), VS Code agent mode
+    # sends camelCase tool names we can't fully enumerate -- so also accept any tool that
+    # carries a file path + content (the real signal). $fp/$content were extracted above.
+    $knownWrite = [string]::Equals($tool, 'Write', $ordinalIgnoreCase) -or [string]::Equals($tool, 'Edit', $ordinalIgnoreCase) -or
+                  [string]::Equals($tool, 'create', $ordinalIgnoreCase) -or $emptyTool
+    if (-not ($knownWrite -or ($fp -and $content))) { exit 0 }
+    if (-not $content) { exit 0 }
+    $writes = @([pscustomobject]@{ Path = $fp; Content = $content })
+}
 
 function Test-GuardPattern {
     param([string]$Pattern, [ValidateSet('secret','test-defeat/suppression')][string]$Category)
-    try { return ($content -cmatch $Pattern) }
+    # Case-sensitive, as -cmatch was; CultureInvariant also folds any inline (?i) the invariant way.
+    try { return [regex]::IsMatch([string]$content, $Pattern, [Text.RegularExpressions.RegexOptions]::CultureInvariant) }
     catch {
         [Console]::Error.WriteLine("guard: regex error in $Category pattern '$Pattern'")
-        if ($Category -eq 'secret') {
+        if ([string]::Equals($Category, 'secret', $ordinal)) {
             $script:reasons += "cannot evaluate secret pattern '$Pattern' — blocking because the high-confidence secret floor is unavailable"
         }
         return $false
     }
 }
 
-if ($fp -cmatch '(?i)\.java$') {
-    # Analyzer/linter silencing. A narrow javac lint key such as @SuppressWarnings("unchecked") on a
-    # proven-safe cast stays allowed; "all" and named PMD/Checkstyle/Sonar rules do not.
-    if ((Test-GuardPattern '//\s*(NOSONAR|NOPMD)\b' 'test-defeat/suppression') -or (Test-GuardPattern 'CHECKSTYLE[:.]OFF' 'test-defeat/suppression') -or
-        (Test-GuardPattern '@(edu\.umd\.cs\.findbugs\.annotations\.)?SuppressFBWarnings\b' 'test-defeat/suppression') -or
-        (Test-GuardPattern '@(java\.lang\.)?SuppressWarnings\s*\([^)]*"(all|PMD\b[^"]*|checkstyle:[^"]*|java:S\d+|squid:[^"]*)"' 'test-defeat/suppression')) { $reasons += "adds an analyzer suppression (NOSONAR / NOPMD / CHECKSTYLE:OFF / @SuppressFBWarnings / @SuppressWarnings naming all or a rule) — Verification Rule #7: failures are signals, fix the cause" }
-    if ((Test-GuardPattern '@(org\.junit\.jupiter\.api\.)?Disabled\b' 'test-defeat/suppression') -or (Test-GuardPattern '@(org\.junit\.)?Ignore\b' 'test-defeat/suppression') -or
-        (Test-GuardPattern '@(org\.testng\.annotations\.)?Test\s*\([^)]*\benabled\s*=\s*false' 'test-defeat/suppression')) { $reasons += "skips a test via @Disabled / @Ignore / @Test(enabled = false) — don't skip; fix the test or record it in TECH_DEBT.md (Verification Rule #5)" }
-    if ((Test-GuardPattern 'assertTrue\(\s*true\s*[),]' 'test-defeat/suppression') -or (Test-GuardPattern 'assertFalse\(\s*false\s*[),]' 'test-defeat/suppression') -or
-        (Test-GuardPattern 'assertThat\(\s*true\s*\)\s*\.isTrue\(\)' 'test-defeat/suppression') -or (Test-GuardPattern 'assertThat\(\s*false\s*\)\s*\.isFalse\(\)' 'test-defeat/suppression')) { $reasons += "adds a tautological assertion (assertTrue(true) / assertThat(true).isTrue()) — assert observable behaviour, not a constant (Test leanness #15)" }
-}
-if ($fp -cmatch '(?i)\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$') {
-    if (Test-GuardPattern 'eslint-disable' 'test-defeat/suppression') { $reasons += "adds an 'eslint-disable' directive — fix the lint cause, don't silence it" }
-    if (Test-GuardPattern '@ts-(ignore|nocheck)' 'test-defeat/suppression') { $reasons += "adds '@ts-ignore'/'@ts-nocheck' — fix the type error, don't suppress it" }
-}
-if ($fp -cmatch '(?i)\.spec\.(ts|tsx|js|jsx|mts|cts)$') {
-    if ((Test-GuardPattern '(?m)^\s*f(it|describe)\s*\(' 'test-defeat/suppression') -or (Test-GuardPattern '\b(it|describe)\.only\s*\(' 'test-defeat/suppression')) { $reasons += "adds a focused test (fit/fdescribe/.only) — it silently skips the rest of the suite; remove it before committing" }
-    if ((Test-GuardPattern '(?m)^\s*x(it|describe)\s*\(' 'test-defeat/suppression') -or (Test-GuardPattern '\b(it|describe)\.skip\s*\(' 'test-defeat/suppression')) { $reasons += "skips a test (xit/xdescribe/.skip) — don't skip; fix the test or record it in TECH_DEBT.md (Verification Rule #5)" }
-    if ((Test-GuardPattern 'expect\(\s*true\s*\)\.toBe\(\s*true\s*\)' 'test-defeat/suppression') -or (Test-GuardPattern 'expect\(\s*false\s*\)\.toBe\(\s*false\s*\)' 'test-defeat/suppression')) { $reasons += "adds a tautological assertion (expect(true).toBe(true)) — assert observable behaviour, not a constant (Test leanness #15)" }
+# The repository is this hook's own ..\.. (the registrations run it from the project root, as the audit
+# and routing hooks assume). $null when that path cannot be read, which leaves every path non-exempt.
+$repoRoot = $null
+try { $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar } catch { }
+
+# A written path read under the repository, by its text alone: nothing here asks the file system. A path with
+# a '~' makes GetFullPath expand an 8.3 short name through the file system, and for an unreachable UNC host
+# that waited ~21 s per path, past the hosts' time limits. '/' is '\'; a relative path is taken under the
+# repository; '.' and '..' collapse here (a '..' above the repository leaves it); a drive path is cut at the
+# repository's root, ordinal-ignore-case, so the folders a checkout sits in decide nothing; '\\?\C:\...'
+# is 'C:\...', and a UNC path's '\\server\share\' is its drive part (a repository opened as \\server\share\repo
+# or \\wsl.localhost\Ubuntu\...). A path that cannot be read this way is never under the repository:
+# drive-relative (C:src), rooted without a drive (\x), \\.\, \\?\UNC\, a leading '~', a URI (file:), or a ':'
+# anywhere past the drive (a stream suffix). $null for those and for a path outside the repository.
+function Get-RepositoryRelativePath([string]$Path) {
+    if (-not $repoRoot) { return $null }
+    $p = $Path.Replace('/', '\')
+    if ([regex]::IsMatch($p, '^\\\\\?\\[A-Za-z]:\\')) { $p = $p.Substring(4) }
+    $drive = ''
+    if ([regex]::IsMatch($p, '^[A-Za-z]:\\')) { $drive = $p.Substring(0, 3); $p = $p.Substring(3) }
+    elseif (($unc = [regex]::Match($p, '^\\\\[^\\.?:][^\\:]*\\[^\\:]+\\')).Success) { $drive = $unc.Value; $p = $p.Substring($drive.Length) }
+    elseif ($p.StartsWith('\', $ordinal) -or $p.StartsWith('~', $ordinal)) { return $null }
+    if ($p.IndexOf(':') -ge 0) { return $null }
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($segment in $p.Split([char]'\')) {
+        if ($segment.Length -eq 0 -or [string]::Equals($segment, '.', $ordinal)) { continue }
+        if ([string]::Equals($segment, '..', $ordinal)) {
+            if ($kept.Count -eq 0) { return $null }
+            $kept.RemoveAt($kept.Count - 1)
+            continue
+        }
+        $kept.Add($segment)
+    }
+    $rest = $kept -join '\'
+    if (-not $drive) { return $rest }
+    $full = $drive + $rest
+    if (-not $full.StartsWith($repoRoot, $ordinalIgnoreCase)) { return $null }
+    return $full.Substring($repoRoot.Length)
 }
 
-$secretKind = $null
-if     (Test-GuardPattern '-----BEGIN [A-Z ]*PRIVATE KEY-----' 'secret')   { $secretKind = 'a private key block' }
-elseif (Test-GuardPattern 'AKIA[0-9A-Z]{16}' 'secret')                     { $secretKind = 'an AWS access key id (AKIA…)' }
-elseif (Test-GuardPattern 'gh[oprsu]_[A-Za-z0-9]{36}' 'secret')            { $secretKind = 'a classic GitHub token (gh*_…)' }
-elseif (Test-GuardPattern 'github_pat_[0-9A-Za-z]{22}_[0-9A-Za-z]{59,}' 'secret') { $secretKind = 'a fine-grained GitHub token (github_pat_…)' }
-elseif (Test-GuardPattern 'xox[baprs]-[A-Za-z0-9-]{10,}' 'secret')         { $secretKind = 'a Slack token (xox…)' }
-elseif (Test-GuardPattern 'sk-[A-Za-z0-9_-]{20,}' 'secret')                { $secretKind = 'an API secret key (sk-…)' }
-elseif (Test-GuardPattern 'AIza[0-9A-Za-z_-]{35}' 'secret')               { $secretKind = 'a Google API key (AIza…)' }
-# The Azurite emulator's published development key is excluded: it is not a secret.
-elseif (Test-GuardPattern 'AccountKey=(?!Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==)[A-Za-z0-9+/]{86}==' 'secret') { $secretKind = 'an Azure storage account key (AccountKey=…)' }
-elseif (Test-GuardPattern '\bsv=\d{4}-\d{2}-\d{2}&[^\s"'']*?\bsig=[A-Za-z0-9%+/]{40,}|\bsig=[A-Za-z0-9%+/]{40,}[^\s"'']*?&sv=\d{4}-\d{2}-\d{2}' 'secret') { $secretKind = 'an Azure SAS token signature (sv=…&sig=…)' }
-if ($secretKind) { $reasons += "contains $secretKind — secrets must not be committed; use env vars / a vault" }
+# The name the extension checks read: the last segment left once '.' and '..' collapse and empty segments drop,
+# as Node, which the hosts run on, resolves a path before it writes (Foo.java\, Foo.java\. and Foo.java\x\.. all
+# write Foo.java). Windows and PowerShell resolve 'Foo.java ' and 'Foo.java.' to Foo.java, so a trailing space or
+# dot is cut (Node keeps the literal name, which only makes this the safe side). Windows also writes
+# 'Foo.java::$DATA' (an NTFS stream suffix, ':name[:type]' on the last segment) into Foo.java itself, so everything
+# from the segment's first ':' is cut first. A drive designator ('C:Foo.java') is not a stream.
+function Get-CheckedFileName([string]$Path) {
+    if ([regex]::IsMatch($Path, '^[A-Za-z]:')) { $Path = $Path.Substring(2) }
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($segment in $Path.Split([char[]]@('\', '/'))) {
+        if ($segment.Length -eq 0 -or [string]::Equals($segment, '.', $ordinal)) { continue }
+        if ([string]::Equals($segment, '..', $ordinal)) { if ($kept.Count -gt 0) { $kept.RemoveAt($kept.Count - 1) }; continue }
+        $kept.Add($segment)
+    }
+    if ($kept.Count -eq 0) { return '' }
+    $name = $kept[$kept.Count - 1]
+    $colon = $name.IndexOf(':')
+    if ($colon -ge 0) { $name = $name.Substring(0, $colon) }
+    return $name.TrimEnd(' ', '.')
+}
 
-# Test and sample paths are exempt from the credential heuristic only when a path segment carries
-# the marker as a whole token: delimited by . _ - or the segment edge (folded, like the routing
-# predicates), or as a PascalCase affix (case-sensitive: the capital is the only word boundary, so
-# Latest and Specification do not qualify but AuthServiceTests and Api.UnitTests do).
-$credentialExempt = $false
-if ($fp) {
-    $segments = @($fp -split '[\\/]' | Where-Object { $_ })
-    for ($i = 0; $i -lt $segments.Count; $i++) {
-        $segment = $segments[$i]
-        $stem = if ($i -eq $segments.Count - 1) { $segment -replace '\.[^.]*$', '' } else { $segment }
-        if ($segment -match '(?i)(^|[._-])(tests?|specs?|mocks?|fixtures?|examples?|samples?|development)([._-]|$)' -or
-            $stem -cmatch '(^|[a-z0-9])(Tests?|Specs?|Mocks?|Fixtures?)$|^(Tests?|Specs?|Mocks?|Fixtures?)[A-Z]') {
-            $credentialExempt = $true; break
+$blocked = New-Object System.Collections.Generic.List[object]
+foreach ($write in $writes) {
+    $fp = $write.Path
+    $content = $write.Content
+    $reasons = @()
+    $fileName = Get-CheckedFileName ([string]$fp)
+
+    # A .java name, or an 8.3 short name (FOOSER~1.JAV is FooService.java where the volume keeps short names),
+    # which keeps only three letters of the extension.
+    if ([regex]::IsMatch($fileName, '(\.java|~[0-9]+\.jav)$', $ci)) {
+        # Analyzer/linter silencing. A narrow javac lint key such as @SuppressWarnings("unchecked") on a
+        # proven-safe cast stays allowed; "all" and named PMD/Checkstyle/Sonar rules do not. An annotation's
+        # argument text may not hold another opening of the same annotation: the match then starts at the last
+        # one before the offending value, so the same writes match, and a run of unclosed openings is read once,
+        # not rescanned from every opening.
+        if ((Test-GuardPattern '//\s*(NOSONAR|NOPMD)\b' 'test-defeat/suppression') -or (Test-GuardPattern 'CHECKSTYLE[:.]OFF' 'test-defeat/suppression') -or
+            (Test-GuardPattern '@(edu\.umd\.cs\.findbugs\.annotations\.)?SuppressFBWarnings\b' 'test-defeat/suppression') -or
+            (Test-GuardPattern '@(java\.lang\.)?SuppressWarnings\s*\((?:(?!@(?:java\.lang\.)?SuppressWarnings\s*\()[^)])*"(all|PMD\b[^"]*|checkstyle:[^"]*|java:S\d+|squid:[^"]*)"' 'test-defeat/suppression')) { $reasons += "adds an analyzer suppression (NOSONAR / NOPMD / CHECKSTYLE:OFF / @SuppressFBWarnings / @SuppressWarnings naming all or a rule) — Verification Rule #7: failures are signals, fix the cause" }
+        if ((Test-GuardPattern '@(org\.junit\.jupiter\.api\.)?Disabled\b' 'test-defeat/suppression') -or (Test-GuardPattern '@(org\.junit\.)?Ignore\b' 'test-defeat/suppression') -or
+            (Test-GuardPattern '@(org\.testng\.annotations\.)?Test\s*\((?:(?!@(?:org\.testng\.annotations\.)?Test\s*\()[^)])*\benabled\s*=\s*false' 'test-defeat/suppression')) { $reasons += "skips a test via @Disabled / @Ignore / @Test(enabled = false) — don't skip; fix the test or record it in TECH_DEBT.md (Verification Rule #5)" }
+        if ((Test-GuardPattern 'assertTrue\(\s*true\s*[),]' 'test-defeat/suppression') -or (Test-GuardPattern 'assertFalse\(\s*false\s*[),]' 'test-defeat/suppression') -or
+            (Test-GuardPattern 'assertThat\(\s*true\s*\)\s*\.isTrue\(\)' 'test-defeat/suppression') -or (Test-GuardPattern 'assertThat\(\s*false\s*\)\s*\.isFalse\(\)' 'test-defeat/suppression')) { $reasons += "adds a tautological assertion (assertTrue(true) / assertThat(true).isTrue()) — assert observable behaviour, not a constant (Test leanness #15)" }
+    }
+    if ([regex]::IsMatch($fileName, '\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$', $ci)) {
+        if (Test-GuardPattern 'eslint-disable' 'test-defeat/suppression') { $reasons += "adds an 'eslint-disable' directive — fix the lint cause, don't silence it" }
+        if (Test-GuardPattern '@ts-(ignore|nocheck)' 'test-defeat/suppression') { $reasons += "adds '@ts-ignore'/'@ts-nocheck' — fix the type error, don't suppress it" }
+    }
+    # Test files: *.spec.* (Jasmine/Karma, Jest, Vitest, Playwright), *.test.* (Vitest and Jest; the Angular
+    # unit-test builder runs both) and Cypress *.cy.*, in any JS or TS extension. The focus and skip forms
+    # those runners document, chained ones included (it.concurrent.only, it.fails.skip, test.only.each,
+    # test.concurrent.fails.only, describe.shuffle.skip, test.skip.concurrent, test.describe.serial.only,
+    # test.fail.only, test.describe.fixme), and Mocha's specify, xcontext and xspecify, which Cypress ships.
+    # Leading whitespace is [^\S\r\n]* (whitespace that cannot cross a line), never \s*: \s spans newlines,
+    # which makes the scan quadratic on a long run of blank lines and stalls the hook. For the same reason a
+    # modifier chain is bounded at three ({0,3}), never *: an open chain rescans a long run of chained names
+    # from every name in it. An 8.3 short name such as APPSPE~1.TS, which Windows opens as app.spec.ts, has lost the
+    # infix, so a ~N name in those extensions is read as a test file too.
+    if ([regex]::IsMatch($fileName, '(\.(spec|test|cy)|~[0-9]+)\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$', $ci)) {
+        if ((Test-GuardPattern '(?m)^[^\S\r\n]*f(it|describe)\s*(\(|\.each\b)' 'test-defeat/suppression') -or (Test-GuardPattern '\b(it|test|describe|suite|context|specify)(\.(concurrent|sequential|fails|shuffle|fail|describe(\.(serial|parallel))?)){0,3}\.only\s*[(.`]' 'test-defeat/suppression')) { $reasons += "adds a focused test (fit/fdescribe/.only) — it silently skips the rest of the suite; remove it before committing" }
+        # On test.skip, test.fixme and Vitest's context.skip only declaration forms count: a title (string,
+        # template or X.name) followed by the body, a literal true, or a chained form such as test.skip.each.
+        # Playwright's test.skip(condition, reason) and test.skip(), and Vitest's context.skip(), run at test time.
+        # A title is read for at most 200 characters: an open read rescans a long line of unclosed calls from
+        # every call in it.
+        if ((Test-GuardPattern '(?m)^[^\S\r\n]*x(it|describe|test|context|specify)\s*(\(|\.each\b)' 'test-defeat/suppression') -or
+            (Test-GuardPattern '\b(it|describe|suite|specify)(\.(concurrent|sequential|fails|shuffle)){0,3}\.skip\s*[(.`]' 'test-defeat/suppression') -or
+            (Test-GuardPattern '\btest(\.(concurrent|sequential|fails|describe)){1,3}\.(skip|fixme)\s*[(.`]' 'test-defeat/suppression') -or
+            (Test-GuardPattern '\b(test\.(skip|fixme)|context\.skip)\s*(\.[A-Za-z_$]|\(\s*([''"`][^\n]{0,200}?[''"`]\s*,|true\b\s*[,)]|[A-Za-z_$][\w$]*\.name\s*,))' 'test-defeat/suppression')) { $reasons += "skips a test (xit/xdescribe/.skip) — don't skip; fix the test or record it in TECH_DEBT.md (Verification Rule #5)" }
+        if ((Test-GuardPattern 'expect\(\s*true\s*\)\.toBe\(\s*true\s*\)' 'test-defeat/suppression') -or (Test-GuardPattern 'expect\(\s*false\s*\)\.toBe\(\s*false\s*\)' 'test-defeat/suppression')) { $reasons += "adds a tautological assertion (expect(true).toBe(true)) — assert observable behaviour, not a constant (Test leanness #15)" }
+    }
+
+    $secretKind = $null
+    if     (Test-GuardPattern '-----BEGIN [A-Z ]*PRIVATE KEY-----' 'secret')   { $secretKind = 'a private key block' }
+    elseif (Test-GuardPattern 'AKIA[0-9A-Z]{16}' 'secret')                     { $secretKind = 'an AWS access key id (AKIA…)' }
+    elseif (Test-GuardPattern 'gh[oprsu]_[A-Za-z0-9]{36}' 'secret')            { $secretKind = 'a classic GitHub token (gh*_…)' }
+    elseif (Test-GuardPattern 'github_pat_[0-9A-Za-z]{22}_[0-9A-Za-z]{59,}' 'secret') { $secretKind = 'a fine-grained GitHub token (github_pat_…)' }
+    elseif (Test-GuardPattern 'xox[baprs]-[A-Za-z0-9-]{10,}' 'secret')         { $secretKind = 'a Slack token (xox…)' }
+    # An sk- key starts a token, or follows an escape that ends in a letter or digit (\n \r \t, \uXXXX as
+    # System.Text.Json writes a quote, \xXX, PowerShell `n `r `t, URL-encoded %XX). Inside a kebab-case
+    # name such as task-list-item-renderer it is not a key. A key glued to any other letter or digit passes.
+    elseif (Test-GuardPattern '(?:(?<![A-Za-z0-9])|(?<=\\[nrt]|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|`[nrt]|%[0-9A-Fa-f]{2}))sk-[A-Za-z0-9_-]{20,}' 'secret') { $secretKind = 'an API secret key (sk-…)' }
+    elseif (Test-GuardPattern 'AIza[0-9A-Za-z_-]{35}' 'secret')               { $secretKind = 'a Google API key (AIza…)' }
+    # The Azurite emulator's published development key is excluded: it is not a secret.
+    elseif (Test-GuardPattern 'AccountKey=(?!Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==)[A-Za-z0-9+/]{86}==' 'secret') { $secretKind = 'an Azure storage account key (AccountKey=…)' }
+    # The SAS signature, either order. The text between the two parts may not hold another opening of the same kind
+    # (sv=…& in the first form, sig= and 40 signature characters in the second): the match then starts at that one,
+    # so the same writes match, and a run of openings is read once, not rescanned to its end from each. The second
+    # form's signature run is atomic: the text after it accepts the same characters, so giving some back only
+    # rescanned that text from every shorter length.
+    elseif (Test-GuardPattern '\bsv=\d{4}-\d{2}-\d{2}&(?:(?!\bsv=\d{4}-\d{2}-\d{2}&)[^\s"''])*?\bsig=[A-Za-z0-9%+/]{40,}|\bsig=(?>[A-Za-z0-9%+/]{40,})(?:(?!\bsig=[A-Za-z0-9%+/]{40,})[^\s"''])*?&sv=\d{4}-\d{2}-\d{2}' 'secret') { $secretKind = 'an Azure SAS token signature (sv=…&sig=…)' }
+    if ($secretKind) { $reasons += "contains $secretKind — secrets must not be committed; use env vars / a vault" }
+
+    # Test and sample paths are exempt from the credential heuristic only when a path segment carries
+    # the marker as a whole token: delimited by . _ - or the segment edge (folded, like the routing
+    # predicates), or as a PascalCase affix (case-sensitive: the capital is the only word boundary, so
+    # Latest and Specification do not qualify but AuthServiceTests and Api.UnitTests do). Only the path under
+    # the repository is read (see Get-RepositoryRelativePath): the folders a checkout sits in, such as
+    # C:\Projects\test\repo, and a '..' that leaves a test folder decide nothing, and a path outside the
+    # repository is never exempt.
+    $credentialExempt = $false
+    $relativePath = if ($fp) { Get-RepositoryRelativePath ([string]$fp) }
+    if ($relativePath) {
+        $segments = @($relativePath -split '[\\/]' | Where-Object { $_ })
+        for ($i = 0; $i -lt $segments.Count; $i++) {
+            $segment = $segments[$i]
+            $stem = if ($i -eq $segments.Count - 1) { $segment -replace '\.[^.]*$', '' } else { $segment }
+            if ([regex]::IsMatch($segment, '(^|[._-])(tests?|specs?|mocks?|fixtures?|examples?|samples?|development)([._-]|$)', $ci) -or
+                $stem -cmatch '(^|[a-z0-9])(Tests?|Specs?|Mocks?|Fixtures?)$|^(Tests?|Specs?|Mocks?|Fixtures?)[A-Z]') {
+                $credentialExempt = $true; break
+            }
         }
     }
-}
-if (-not $credentialExempt) {
-    $m = [regex]::Match($content, '(?i)(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|client[_-]?secret)["'' ]*[:=]\s*["''][^"'']{8,}["'']|connectionstring["'' ]*[:=]\s*["''][^"'']*(?:password|pwd)\s*=\s*[^;"'']{4,}[^"'']*["'']|connectionstring["'' ]*[:=]\s*["''][^"'']*://[^/\s:@]+:[^/\s@]+@[^"'']*["'']')
-    if ($m.Success -and $m.Value -notmatch '(?i)(changeme|placeholder|your[_-]|example|dummy|<[^>]+>|\$\{|process\.env|%[A-Z_]+%)') {
-        $reasons += "assigns a hardcoded credential literal — move it to env vars / a vault"
+    if (-not $credentialExempt) {
+        # A placeholder word anywhere in the matched text exempts it, as it always has. <...> is written so that its
+        # content holds no '<' except as its last character: that finds the same matches (a '<' inside the content
+        # starts a match of its own, except one right before the '>'), and a long run of '<' is no longer rescanned
+        # to its end from every '<' (80,000 of them took 125 s on Windows PowerShell 5.1).
+        $placeholder = '(changeme|placeholder|your[_-]|example|dummy|<(?:[^<>]+|[^<>]*<)>|\$\{|process\.env|%[A-Z_]+%)'
+        # A release-pipeline token (#{X}#, __X__, $(X), {{X}}) is replaced at deploy time, so it exempts the
+        # credential value it stands in for, and only that value: a token elsewhere must not hide a literal.
+        $token = '^\s*(?:#\{[^}]{1,200}\}#|__[A-Za-z0-9_.:-]{1,200}__|\$\([A-Za-z0-9_.:-]{1,200}\)|\{\{[^}]{1,200}\}\}|replace[_-]?me|\*{6,200})\s*$'
+        # A connection string can carry several passwords (CertificatePassword=, SSL Password=, Proxy
+        # Password=), so every password and userinfo value in the match must be a token to exempt it. The first
+        # value that is not a token decides, and the rest are not read: collecting them all first (an array grown
+        # with +=) took 27 s on a literal of 30,000 password keys.
+        function Test-CredentialMatch($Match) {
+            if ([regex]::IsMatch($Match.Value, $placeholder, $ci)) { return $false }
+            $value = $Match.Groups['v'].Value
+            if ($value -and -not [regex]::IsMatch($value, $token, $ci)) { return $true }
+            $inner = [regex]::Match($Match.Value, '(?:password|pwd)\s*=\s*(?<v>(?>[^;"'']{4,}))|://[^/\s:@"'']+:(?<v>[^/\s@"'']+)@', $ci)
+            while ($inner.Success) {
+                $value = $inner.Groups['v'].Value
+                if ($value -and -not [regex]::IsMatch($value, $token, $ci)) { return $true }
+                $inner = $inner.NextMatch()
+            }
+            return $false
+        }
+        # Every credential-shaped match is checked, so an earlier placeholder cannot hide a later literal.
+        # A connection string must close its quote, so the (?=...) asks once whether the quote-free run ends
+        # in one: without it each password= in a literal that never closes rescanned the run to its end, so a
+        # long enough write outlasted the hook's time limit. The same writes match as before.
+        $credentialHit = $false
+        foreach ($m in [regex]::Matches($content, '(password|passwd|pwd|secret|ap[i\u0130\u0131][_-]?key|access[_-]?key|client[_-]?secret)["'' ]*[:=]\s*["''](?<v>[^"'']{8,})["'']|connect[i\u0130\u0131]onstr[i\u0130\u0131]ng["'' ]*[:=]\s*["''](?=[^"'']*["''])[^"'']*(?:password|pwd)\s*=\s*(?<v>(?>[^;"'']{4,}))[^"'']*["'']|connect[i\u0130\u0131]onstr[i\u0130\u0131]ng["'' ]*[:=]\s*["''](?=[^"'']*["''])[^"'']*://[^/\s:@]+:(?<v>[^/\s@]+)@[^"'']*["'']', $ci)) {
+            if (Test-CredentialMatch $m) { $credentialHit = $true; break }
+        }
+        # A JSON settings file (the .NET appsettings.json layout, which a service beside the Java code may
+        # carry) names each connection string inside a ConnectionStrings object, so no connectionString key
+        # sits beside the value; check every entry of each section.
+        # The section capture skips whole strings, so a brace inside a value (ODBC Driver={...}) does not
+        # end it; atomic groups keep both patterns linear on Windows PowerShell 5.1.
+        if (-not $credentialHit) {
+            foreach ($section in [regex]::Matches($content, '"connect[i\u0130\u0131]onstr[i\u0130\u0131]ngs"\s*:\s*\{((?:(?>"(?:[^"\\]|\\.)*")|[^{}"])*)', $ci)) {
+                foreach ($entry in [regex]::Matches($section.Groups[1].Value, '"[^"]*"\s*:\s*"[^"]*(?:(?:password|pwd)\s*=\s*(?<v>(?>[^;"]{4,}))|://[^/\s:@"]+:(?<v>[^/\s@"]+)@)[^"]*"', $ci)) {
+                    if (Test-CredentialMatch $entry) { $credentialHit = $true; break }
+                }
+                if ($credentialHit) { break }
+            }
+        }
+        if ($credentialHit) {
+            $reasons += "assigns a hardcoded credential literal — move it to env vars / a vault"
+        }
+        # Spring configuration files hold values unquoted (spring.datasource.password=..., password: ...),
+        # which the quoted-literal heuristic above cannot see. A ${...} placeholder is the expected form, and a
+        # release-pipeline token stands in for its value as above. Every match is checked, so an earlier
+        # placeholder cannot hide a later literal; the key name spells each i as the quoted check does.
+        if ([regex]::IsMatch($fileName, '^(application|bootstrap)[^\\/]*\.(properties|ya?ml)$', $ci)) {
+            $springPlaceholder = '(changeme|changeit|placeholder|your[_-]|example|dummy|<(?:[^<>]+|[^<>]*<)>|\$\{|%[A-Z_]+%)'
+            foreach ($m in [regex]::Matches($content, '(?m)^[ \t]*[\w.\[\]-]*(password|passwd|pwd|secret|ap[iİı][_-]?key|access[_-]?key|client[_-]?secret)[ \t]*[:=][ \t]*["'']?(?<v>[^\s"''#]{8,})', $ci)) {
+                if (-not [regex]::IsMatch($m.Value, $springPlaceholder, $ci) -and -not [regex]::IsMatch($m.Groups['v'].Value, $token, $ci)) {
+                    $reasons += 'assigns a hardcoded credential in Spring configuration — reference an environment variable or vault through a ${...} placeholder'
+                    break
+                }
+            }
+        }
     }
+
+    if ($reasons.Count -gt 0) { $blocked.Add([pscustomobject]@{ Path = $fp; Reasons = $reasons }) }
 }
-# Spring configuration files hold values unquoted (spring.datasource.password=..., password: ...),
-# which the quoted-literal heuristic above cannot see. A ${...} placeholder is the expected form.
-if (-not $credentialExempt -and $fp -match '(?i)(^|[\\/])(application|bootstrap)[^\\/]*\.(properties|ya?ml)$') {
-    $m = [regex]::Match($content, '(?im)^[ \t]*[\w.\[\]-]*(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|client[_-]?secret)[ \t]*[:=][ \t]*["'']?[^\s"''#]{8,}')
-    if ($m.Success -and $m.Value -notmatch '(?i)(changeme|changeit|placeholder|your[_-]|example|dummy|<[^>]+>|\$\{|%[A-Z_]+%)') {
-        $reasons += 'assigns a hardcoded credential in Spring configuration — reference an environment variable or vault through a ${...} placeholder'
-    }
-}
+if ($blocked.Count -eq 0) { exit 0 }
 
-if ($reasons.Count -eq 0) { exit 0 }
-
-$target = if ($fp) { $fp } else { 'the target file' }
-$msg = "Blocked write to ${target}: it " + ($reasons -join '; ') + "."
-
-# Emit a block response by detected input shape. PascalCase Edit/Write (and the ambiguous empty
-# tool) emit the Claude-shaped signal: reason on stderr plus exit 2. Other shapes emit a documented
-# Copilot-compatible superset deny: top-level `permissionDecision` plus the same decision nested in
-# `hookSpecificOutput`. These emitted shapes and registration do not prove that a client fired the
-# hook or honored the denial; client behavior is capability-specific. See
-# docs/enforcement-surfaces.md.
-if ($tool -ceq 'Edit' -or $tool -ceq 'Write' -or $tool -eq '') {
-    [Console]::Error.WriteLine($msg)
-    exit 2
-}
-
-[ordered]@{
-    permissionDecision       = 'deny'
-    permissionDecisionReason = $msg
-    hookSpecificOutput       = [ordered]@{ permissionDecision = 'deny'; permissionDecisionReason = $msg }
-} | ConvertTo-Json -Compress -Depth 6
-exit 0
+$msg = @($blocked | ForEach-Object {
+    $target = if ($_.Path) { $_.Path } else { 'the target file' }
+    "Blocked write to ${target}: it " + ($_.Reasons -join '; ') + '.'
+}) -join ' '
+Exit-Blocked $msg

@@ -1,6 +1,6 @@
 ---
-agent: agent
-description: Cross-check all documentation against the codebase and between instruction files. Reports drift.
+name: docs-sync
+description: "Documentation drift check: cross-checks AGENTS.md, FRAMEWORK-CONTEXT.md, registers, and skills against the codebase and each other; reports drift, contradictions, and stale entries with proposed fixes. Read-mostly; safe to run anytime."
 ---
 
 Read `AGENTS.md` and `.claude/commands/docs-sync.md`, then execute the docs-sync workflow defined there.
@@ -11,4 +11,4 @@ Do NOT apply changes automatically. Present the report and let the developer dec
 
 ## Scope
 
-${input:scope:Optional — narrow the sync to a specific section or area}
+Any text after `/docs-sync` narrows the sync to a specific section or area; with none, the sync covers everything. Use it wherever `.claude/commands/docs-sync.md` says `$ARGUMENTS`.

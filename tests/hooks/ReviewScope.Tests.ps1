@@ -254,6 +254,34 @@ It 'refuses path-list and Git-enumerated content through a directory reparse poi
     }
 }
 
+# A repository at a volume root trims its root to 'X:', so the ancestor walk reaches 'X:\' and Split-Path then yields an
+# empty cursor; every walk must stop there instead of handing '' to Get-Item. A subst drive cannot reach this (Git reports
+# the folder it maps), so the three walks are asserted from the AST.
+It 'every repository ancestor walk stops when the cursor is empty, as at a drive root' {
+    $ast = [Management.Automation.Language.Parser]::ParseFile($builder, [ref]$null, [ref]$null)
+    $walks = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.WhileStatementAst] -and $n.Condition.Extent.Text -match 'Equals\(\$cursor, \$script:RepoRoot' }, $true))
+    Assert ($walks.Count -eq 3) "expected the three repository ancestor walks, found $($walks.Count)"
+    foreach ($walk in $walks) { Assert ($walk.Condition.Extent.Text.StartsWith('$cursor -and')) "the ancestor walk at line $($walk.Extent.StartLineNumber) does not stop when the cursor is empty" }
+}
+# No test can give a folder the cloud-files attribute, so the predicate is taken from the builder's own AST.
+It 'the builder predicate calls a reparse point with no link type a folder and a junction or symlink a link' {
+    $ast = [Management.Automation.Language.Parser]::ParseFile($builder, [ref]$null, [ref]$null)
+    $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-IsLinkEntry' }, $true)
+    Assert ($null -ne $fn) 'the builder defines no Test-IsLinkEntry; any reparse point is treated as a link'
+    $predicate = $fn.Body.GetScriptBlock()
+    $dir = [IO.FileAttributes]'Directory, ReparsePoint'
+    Assert (-not (& $predicate ([pscustomobject]@{ Attributes = $dir; LinkType = $null; Target = $null }))) 'a cloud-files folder (no LinkType, no Target) was called a link'
+    Assert (-not (& $predicate ([pscustomobject]@{ Attributes = $dir; LinkType = ''; Target = @() }))) 'a cloud-files folder (empty LinkType, empty Target) was called a link'
+    Assert (& $predicate ([pscustomobject]@{ Attributes = $dir; LinkType = 'Junction'; Target = @('C:\x') })) 'a junction was not called a link'
+    Assert (& $predicate ([pscustomobject]@{ Attributes = $dir; LinkType = 'SymbolicLink'; Target = @('C:\x') })) 'a directory symlink was not called a link'
+    Assert (& $predicate ([pscustomobject]@{ Attributes = $dir; LinkType = $null; Target = @('C:\x') })) 'a reparse point that reports a Target was not called a link'
+    Assert (-not (& $predicate ([pscustomobject]@{ Attributes = [IO.FileAttributes]'Directory'; LinkType = 'Junction'; Target = @('C:\x') }))) 'an entry without the reparse attribute was called a link'
+    Assert (-not (& $predicate $null)) 'a missing entry was called a link'
+    $bare = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.BinaryExpressionAst] -and $n.Operator -eq 'Band' -and $n.Extent.Text -match 'ReparsePoint' }, $true) |
+        Where-Object { $_.Extent.StartOffset -lt $fn.Extent.StartOffset -or $_.Extent.StartOffset -ge $fn.Extent.EndOffset })
+    Assert ($bare.Count -eq 0) "the builder still tests the reparse attribute alone at: $(($bare | ForEach-Object { $_.Extent.StartLineNumber }) -join ', ')"
+}
+
 It 'scanner rejects tampered bytes but classifies an actual read lock as CANNOT EXAMINE' {
     $repo = New-ReviewRepo; $bundle = New-BundlePath
     try {
@@ -283,6 +311,47 @@ It 'scanner rejects tampered bytes but classifies an actual read lock as CANNOT 
     } finally {
         Remove-Item -LiteralPath $repo -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $bundle -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+It 'keeps two paths that differ only by letter case in the layer inventory and the scanner accepts the bundle' {
+    $repo = New-ReviewRepo; $bundle = New-BundlePath
+    try {
+        # A Windows folder cannot hold both names, so both entries go in through the index only.
+        & git -C $repo config core.ignorecase false 2>&1 | Out-Null
+        foreach ($name in @('tests/Case.Tests.ps1','tests/case.tests.ps1')) {
+            $blob = ("Assert '$name'`n" | & git -C $repo hash-object -w --stdin)
+            & git -C $repo update-index --add --cacheinfo "100644,$blob,$name" 2>&1 | Out-Null
+        }
+        $result = Invoke-AtRepo $repo $builder @('-Mode','Uncommitted','-OutputPath',$bundle)
+        Assert ($result.Exit -eq 0) "case-pair capture failed: $($result.Text)"
+        $staged = @((Read-Manifest $bundle).layers | Where-Object name -eq staged)[0]
+        Assert ((@($staged.paths) -ccontains 'tests/Case.Tests.ps1') -and (@($staged.paths) -ccontains 'tests/case.tests.ps1')) "a case-only twin vanished from the staged inventory: $(@($staged.paths) -join ',')"
+        $scan = Invoke-AtRepo $repo $scanner @('-ScopePath',$bundle)
+        Assert ($scan.Exit -eq 0) "scanner rejected the bundle the builder produced: $($scan.Exit) $($scan.Text)"
+    } finally {
+        Remove-Item -LiteralPath $repo -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $bundle -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+It 'a caller''s GIT_LITERAL_PATHSPECS does not empty a path-filtered capture, which would read the :(literal) prefix as part of the file name' {
+    $repo = New-ReviewRepo; $bundle = New-BundlePath; $paths = $null
+    $prior = [Environment]::GetEnvironmentVariable('GIT_LITERAL_PATHSPECS', 'Process')
+    try {
+        [IO.File]::WriteAllText((Join-Path $repo 'tests/Foo.Tests.ps1'), "Assert 1`n", [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $repo 'tests/New.Tests.ps1'), "Assert 'new'`n", [Text.UTF8Encoding]::new($false))
+        $paths = New-PathFile @('tests/Foo.Tests.ps1', 'tests/New.Tests.ps1')
+        $env:GIT_LITERAL_PATHSPECS = '1'
+        $result = Invoke-AtRepo $repo $builder @('-Mode','Uncommitted','-OutputPath',$bundle,'-PathFile',$paths)
+        Assert ($result.Exit -eq 0) "capture failed: $($result.Text)"
+        $selection = @((Read-Manifest $bundle).selection | ForEach-Object { "$($_.path)@$($_.layer)" })
+        Assert (($selection -ccontains 'tests/Foo.Tests.ps1@unstaged') -and ($selection -ccontains 'tests/New.Tests.ps1@untracked')) "the selected changes were not captured: $($selection -join ', ')"
+    } finally {
+        if ($null -eq $prior) { Remove-Item -LiteralPath Env:GIT_LITERAL_PATHSPECS -ErrorAction SilentlyContinue } else { $env:GIT_LITERAL_PATHSPECS = $prior }
+        Remove-Item -LiteralPath $repo -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $bundle -Recurse -Force -ErrorAction SilentlyContinue
+        if ($paths) { Remove-Item -LiteralPath $paths -Force -ErrorAction SilentlyContinue }
     }
 }
 

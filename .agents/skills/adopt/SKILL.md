@@ -1,6 +1,7 @@
 ---
-agent: agent
-description: Adopt this repository into the AI Tech Lead Framework — discovers existing AI artifacts (Cursor, Copilot, Aider, Continue, generic docs) and merges them into the canonical structure without losing work; derive applicable profiles from repository evidence.
+name: adopt
+description: "Consolidate pre-existing AI tooling (Cursor rules, Copilot instructions, AGENTS.md, ADRs, generic docs) into the canonical framework structure with provenance review. Developer-initiated only."
+disable-model-invocation: true
 ---
 
 Read `.claude/commands/adopt.md` in this repository, then execute the adoption workflow defined there.
@@ -11,8 +12,8 @@ Read `.claude/commands/adopt.md` in this repository, then execute the adoption w
 
 Use this when the repo already has *some* AI tooling or documentation. If the repo has nothing AI-related yet, run `/bootstrap` directly instead.
 
-**Headless (agent-driven, non-interactive) adoption.** When this prompt runs non-interactively — an installing agent via `copilot -p` / `claude -p`, no developer at the keyboard — include a `--headless` directive in the notes below. `adopt.md`'s **Headless mode** then applies: the run **prepares** adoption on an `adopt-ai-framework` branch and **stages** every `AGENTS.md` / `TECH_DEBT.md` merge for a human to apply at PR review — it never applies untrusted discovered content and never opens the PR. Omit `--headless` when a developer is present (interactive VS Code), so the normal show-each-merge gates run.
+**Headless (agent-driven, non-interactive) adoption.** When the workflow runs non-interactively — an installing agent via `copilot -p` / `claude -p`, no developer at the keyboard — the agent reads `.claude/commands/adopt.md` itself (a model cannot load this skill) with a `--headless` directive. `adopt.md`'s **Headless mode** then applies: the run **prepares** adoption on an `adopt-ai-framework` branch and **stages** every `AGENTS.md` / `TECH_DEBT.md` merge for a human to apply at PR review — it never applies untrusted discovered content and never opens the PR. Omit `--headless` when a developer is present (interactive VS Code or Copilot CLI), so the normal show-each-merge gates run.
 
 ## Notes
 
-${input:notes:Optional — anything specific about the existing setup the adoption should know}
+The notes are the text after `/adopt`: anything specific about the existing setup, and the `--headless` directive when there is one. Use them wherever `.claude/commands/adopt.md` says `$ARGUMENTS`; there may be none.

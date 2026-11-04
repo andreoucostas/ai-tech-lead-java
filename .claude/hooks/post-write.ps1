@@ -4,33 +4,48 @@
 # Tool surfaces handled:
 #   Claude Code (CLI + VS Code extension)  -- tool_name in {Write,Edit}; path at tool_input.file_path
 #   GitHub Copilot (cloud agent + CLI)     -- toolName  in {edit,create}; path at toolArgs.filePath
+#   apply_patch (GPT models on Copilot)    -- the first file its patch names that the build reads
 # Throttled to one build per 60 seconds to avoid stomping on a long-running compile.
 
 $ErrorActionPreference = 'SilentlyContinue'
 
-# Bounded build. The agent host waits for this hook (Claude Code's default hook timeout is 600 s), so
-# the tool runs as a child process until the deadline: 45 s, or ATL_POSTWRITE_BUDGET_SEC (whole
-# seconds, 1-600) when set in the hook's environment. On expiry the whole process tree is killed.
-# Returns $null when the result is unknown -- no launchable tool, a failed launch, or an exceeded
-# budget -- so an unverified build is never reported as broken.
-function Get-BuildDeadline {
-    $budget = 45
+# Bounded build. The agent host waits for this hook but kills it at the registered timeout (90 s on
+# Claude Code, 120 s on Copilot), so the tool runs as a child process until the deadline: 45 s, or
+# ATL_POSTWRITE_BUDGET_SEC (whole seconds; 80 at most, a larger value counts as 80 so the run ends
+# before the 90 s registration) when set in the hook's environment. One deadline covers the whole run,
+# including the standalone retry of a module the reactor does not list. On expiry the whole process
+# tree is killed. Returns $null when the result is unknown -- no launchable tool, a failed launch, or an
+# exceeded budget -- so an unverified build is never reported as broken.
+function Get-PostWriteBudget {
     $requested = 0
-    if ([int]::TryParse([string]$env:ATL_POSTWRITE_BUDGET_SEC, [ref]$requested) -and $requested -ge 1 -and $requested -le 600) {
-        $budget = $requested
+    if ([int]::TryParse([string]$env:ATL_POSTWRITE_BUDGET_SEC, [ref]$requested) -and $requested -ge 1) {
+        return [Math]::Min($requested, 80)
     }
-    return [DateTime]::UtcNow.AddSeconds($budget)
+    return 45
 }
+function Get-BuildDeadline { return [DateTime]::UtcNow.AddSeconds((Get-PostWriteBudget)) }
 
-function Invoke-BoundedTool([string]$Name, [string[]]$Arguments, [string]$WorkDir, [DateTime]$Deadline) {
-    # Only files CreateProcess starts directly: the wrappers' and distributions' extensionless shell
-    # scripts (mvnw, gradlew, mvn, gradle) cannot be launched by Process.Start on Windows.
+# Only files CreateProcess starts directly: the wrappers' and distributions' extensionless shell
+# scripts (mvnw, gradlew, mvn, gradle) cannot be launched by Process.Start on Windows. A wrapper is
+# named by its full path and tested literally: to Get-Command a folder name such as 'Dev [App]' is a
+# wildcard pattern, which matches nothing, so the build would silently never run.
+function Resolve-Launcher([string]$Name) {
+    if ([IO.Path]::IsPathRooted($Name)) {
+        if ((Test-Path -LiteralPath $Name -PathType Leaf) -and $Name -match '\.(exe|cmd|bat)$') { return $Name }
+        return $null
+    }
     $exe = @(Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue |
         Where-Object { $_.Source -match '\.(exe|cmd|bat)$' } | Select-Object -First 1)
     if ($exe.Count -eq 0) { return $null }
+    return $exe[0].Source
+}
+
+function Invoke-BoundedTool([string]$Name, [string[]]$Arguments, [string]$WorkDir, [DateTime]$Deadline) {
+    $launch = Resolve-Launcher $Name
+    if (-not $launch) { return $null }
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $exe[0].Source
+        $psi.FileName = $launch
         $psi.Arguments = (($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' ')
         $psi.WorkingDirectory = $WorkDir
         $psi.UseShellExecute = $false
@@ -74,10 +89,23 @@ function Invoke-BoundedTool([string]$Name, [string[]]$Arguments, [string]$WorkDi
     return [pscustomobject]@{ Code = $proc.ExitCode; Lines = $lines }
 }
 
-$null = New-Item -ItemType Directory -Path .claude\.state -Force
+# The repository is the folder that holds this hook's .claude\hooks folder, as session-start.ps1 finds
+# it: PowerShell's location need not be the repository (a sandboxed host may start hooks at the drive
+# root), so the hook moves there and keeps its state under it. Every path it tests or writes is literal:
+# to a non-literal Test-Path a folder name such as 'Dev [App]' is a wildcard pattern.
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+Set-Location -LiteralPath $repoRoot
+# The walks below look for a build from the written file up to this folder and no further: a pom.xml,
+# Gradle settings file or Maven wrapper above the repository belongs to something else.
+$repoRootTrim = $repoRoot.TrimEnd('\')
+$stateDir = Join-Path $repoRoot '.claude\.state'
+[void][IO.Directory]::CreateDirectory($stateDir)
 
-$inputJson = [Console]::In.ReadToEnd()
+# The agents send the event as UTF-8. [Console]::In would decode it with the console's input code page (437, 850 or
+# 1252 on a default Windows console), so the stream is read as UTF-8; [Console]::InputEncoding is left alone, as it is the user's console's.
+$inputJson = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))).ReadToEnd()
 $filePath = ''
+$patchPaths = @()
 # Pre-declare so a malformed/empty payload leaves $tn = '' (not $null): the surface-routing at the
 # end uses `$tn -eq ''` for Claude's empty-case exit-2 path, and $null -eq '' is False in PowerShell
 # -- which would misroute a build failure to the Copilot exit-0 branch. Keeping it '' preserves the
@@ -113,21 +141,35 @@ if (-not [string]::IsNullOrEmpty($inputJson)) {
                           $obj.tool_input.file_text, $obj.tool_input.new_str, $obj.tool_input.text,
                           $ta.content, $ta.new_string, $ta.newString, $ta.file_text, $ta.new_str, $ta.text) |
                          Where-Object { $_ }
+        # apply_patch, the file tool GPT models use on Copilot, sends one V4A patch string instead of a
+        # path and content: as toolArgs (.github/hooks/hooks.json, toolName apply_patch) or tool_input
+        # (.claude/settings.json, tool_name Edit), or as the `input` of either. Its paths -- each
+        # section's, and its new one when it moves -- come from guard.ps1's own section split, loaded
+        # from that file, so this hook and the guard never read one patch differently.
+        $patchText = $null
+        foreach ($v in @($ta.input, $obj.tool_input.input, $ta, $obj.tool_input)) { if ($v -is [string]) { $patchText = $v; break } }
+        if ($null -eq $patchText -and $obj.toolArgs -is [string] -and $null -eq $ta) { $patchText = $obj.toolArgs }
+        if ($tn -eq 'apply_patch' -or (-not ($filePath -or $contentParts) -and $patchText -match '\*\*\* (?:Add|Update|Delete) File:')) {
+            $guardAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'guard.ps1'), [ref]$null, [ref]$null)
+            $split = $guardAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-PatchSections' }, $true)
+            . ([scriptblock]::Create($split.Extent.Text))
+            $patchPaths = @(foreach ($section in (Get-PatchSections ([string]$patchText) ([int]::MaxValue))) { $section.Paths })
+        }
         $knownWrite = (@('Write','Edit','edit','create') -contains $tn) -or ($tn -eq '')
-        if (-not ($knownWrite -or ($filePath -and $contentParts))) { exit 0 }
+        if (-not ($knownWrite -or ($filePath -and $contentParts) -or $patchPaths)) { exit 0 }
     } catch { }
 }
 
-if ([string]::IsNullOrEmpty($filePath) -and $env:CLAUDE_FILE_PATH) {
+if ([string]::IsNullOrEmpty($filePath) -and $patchPaths.Count -eq 0 -and $env:CLAUDE_FILE_PATH) {
     $filePath = $env:CLAUDE_FILE_PATH
 }
 
-if ([string]::IsNullOrEmpty($filePath)) { exit 0 }
 # Trigger on what the compile actually consumes: Java sources plus the build definition. A broken
 # pom.xml, build script or version catalog breaks the build as surely as a .java edit; resources and
-# other files stay excluded -- a compile cannot catch their breakage.
-$normalized = $filePath -replace '\\', '/'
-if ($normalized -notmatch '(\.java|(^|/)pom\.xml|\.gradle|\.gradle\.kts|(^|/)libs\.versions\.toml)$') { exit 0 }
+# other files stay excluded -- a compile cannot catch their breakage. A patch builds for the first file
+# it names that the build reads.
+$filePath = @(@($filePath) + $patchPaths | Where-Object { ($_ -replace '\\', '/') -match '(\.java|(^|/)pom\.xml|\.gradle|\.gradle\.kts|(^|/)libs\.versions\.toml)$' })[0]
+if (-not $filePath) { exit 0 }
 
 # Bail cleanly if no JDK is visible: the build tools cannot start without one.
 if ([string]::IsNullOrEmpty($env:JAVA_HOME) -and -not (Get-Command java -CommandType Application -ErrorAction SilentlyContinue)) { exit 0 }
@@ -138,8 +180,8 @@ try { $dir = (Resolve-Path -LiteralPath $fileDir -ErrorAction Stop).Path } catch
 
 # Discover the build: walk up from the written file. The first directory holding a build file decides
 # the tool (Gradle when it holds a Gradle build or settings file and either a Gradle wrapper or no
-# pom.xml; otherwise Maven). Every walk stops at the Git root, so a repository nested in another
-# project's directory is never built as part of it.
+# pom.xml; otherwise Maven). Every walk stops at the repository root and at a Git root, so neither a
+# build above the repository nor a repository nested in another project's directory is built as part of it.
 function Test-Any([string]$Dir, [string[]]$Names) {
     foreach ($n in $Names) { if (Test-Path -LiteralPath (Join-Path $Dir $n)) { return $true } }
     return $false
@@ -149,6 +191,7 @@ function Get-Ancestors([string]$Start) {
     $probe = $Start
     while ($probe) {
         $chain += $probe
+        if ($probe.TrimEnd('\') -ieq $repoRootTrim) { break }
         if (Test-Path -LiteralPath (Join-Path $probe '.git')) { break }
         $parent = Split-Path -Parent $probe
         if ([string]::IsNullOrEmpty($parent) -or $parent -eq $probe) { break }
@@ -202,17 +245,17 @@ if ($tool -eq 'maven') {
     $failHeader = '## gradle testClasses failed'
 }
 # Bail cleanly when neither the project's wrapper nor a build tool on PATH can be launched.
-if (-not (Get-Command $launcher -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -match '\.(exe|cmd|bat)$' })) { exit 0 }
+if (-not (Resolve-Launcher $launcher)) { exit 0 }
 
 # Throttle: skip if a build was started within the last 60 seconds.
-$stamp = '.claude\.state\last-build-ts'
+$stamp = Join-Path $stateDir 'last-build-ts'
 # UTC integer epoch. NOT Get-Date -UFormat %s: under Windows PowerShell 5.1 that returns a
 # fractional local-time string, and [double]::Parse is culture-sensitive -- in comma-decimal
 # locales (de-DE/el-GR/fr-FR) the dot is a group separator, so the value overflows Int32 and
 # throws on every write. This form is culture-free, integer, and UTC.
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-if (Test-Path $stamp) {
-    $lastRaw = Get-Content $stamp -Raw
+if (Test-Path -LiteralPath $stamp) {
+    $lastRaw = Get-Content -LiteralPath $stamp -Raw
     if ($lastRaw) {
         $last = 0
         if ([int]::TryParse($lastRaw.Trim(), [ref]$last) -and ($now - $last) -lt 60) {
@@ -220,7 +263,7 @@ if (Test-Path $stamp) {
         }
     }
 }
-Set-Content -Path $stamp -Value $now -Encoding ASCII
+Set-Content -LiteralPath $stamp -Value $now -Encoding ASCII
 
 # Only surface output on failure — emitting the build summary every successful write wastes context tokens.
 $deadline = Get-BuildDeadline
@@ -234,7 +277,7 @@ if ($run -and $run.Code -ne 0 -and $extraArgs.Count -gt 0 -and
 if ($null -eq $run) {
     # Not verified (budget exceeded or no launch): back off for 300 s so a build that cannot finish
     # inside the budget does not cost the agent another full budget on the next write.
-    Set-Content -Path $stamp -Value ($now + 300 - 60) -Encoding ASCII
+    Set-Content -LiteralPath $stamp -Value ($now + 300 - 60) -Encoding ASCII
     exit 0
 }
 if ($run.Code -eq 0) { exit 0 }
@@ -245,7 +288,7 @@ if ($run.Code -eq 0) { exit 0 }
 # and back off like a timeout.
 $notVerified = '(?i)offline mode|No cached version|Could not resolve all (files|dependencies|artifacts) for configuration|could not resolve plugin artifact|was not found in any of the following sources|Could not find the selected project in the reactor|Task ''[^'']+'' not found|JAVA_HOME|no ''java'' command could be found|Cannot find a Java installation|No locally installed toolchains|release version \d+ not supported|invalid (target|source) release|Unsupported class file major version|services\.gradle\.org|Failed to fetch|Cannot download|UnknownHostException'
 if (@($run.Lines | Where-Object { $_ -match $notVerified }).Count -gt 0) {
-    Set-Content -Path $stamp -Value ($now + 300 - 60) -Encoding ASCII
+    Set-Content -LiteralPath $stamp -Value ($now + 300 - 60) -Encoding ASCII
     $note = "Build not verified: $label could not resolve its dependencies offline or could not start a JDK; run the build once with network access (and a JDK on JAVA_HOME or PATH) to enable the post-write build check."
     if ($tn -ceq 'Edit' -or $tn -ceq 'Write' -or $tn -eq '') {
         (@{ hookSpecificOutput = @{ hookEventName = 'PostToolUse'; additionalContext = $note } } | ConvertTo-Json -Compress)
@@ -256,7 +299,7 @@ if (@($run.Lines | Where-Object { $_ -match $notVerified }).Count -gt 0) {
 }
 
 # Clear the throttle stamp so the next write rebuilds instead of skipping a known-broken build.
-Remove-Item $stamp -Force
+Remove-Item -LiteralPath $stamp -Force
 
 $msg = "$failHeader -- fix before continuing:`n" + ($run.Lines -join "`n")
 

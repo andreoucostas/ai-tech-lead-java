@@ -26,5 +26,5 @@ the Java delivery profile alone does not justify creating an ArchUnit test.
 3. **CI**: derive the exact scoped command that runs the new architecture test in this repo
    (for example a targeted `mvnw.cmd -B -pl <module> test` or `gradlew.bat :<module>:test --tests ArchitectureTest` when that is the established runner), record it under
    `AGENTS.md > Conventions > Verification Commands`, and put that exact command in the required
-   build. Do not assume a reactor-wide or root-project invocation or register a module in an aggregator build that does not exist.
+   build. Do not assume a reactor-wide or root-project invocation yourself (a recorded row, even one recorded from a build file, is evidence and may be used) or register a module in an aggregator build that does not exist.
 4. **Don't weaken rules to go green** — record current violations in `TECH_DEBT.md` (Category: Architecture) and burn them down via the Trojan Horse.
