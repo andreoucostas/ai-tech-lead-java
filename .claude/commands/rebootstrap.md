@@ -46,8 +46,7 @@ Unless `$ARGUMENTS` contains `full`, compare the working tree with the baseline 
 pwsh -NoProfile -File scripts/bootstrap-baseline.ps1 -Mode Impact
 ```
 
-(Windows PowerShell 5.1 fallback: `powershell -NoProfile -ExecutionPolicy Bypass -File
-scripts/bootstrap-baseline.ps1 -Mode Impact`.) Paths `framework-ownership.json` lists never count as changes. Act on
+Paths `framework-ownership.json` lists never count as changes. Act on
 its last line:
 
 - `RESULT stop`: nothing relevant changed since the `BASELINE` date. Report that, quote any bounded
@@ -162,7 +161,7 @@ Wait for the user's response before applying each chunk. If the user says "edit"
 
 ### 3a-discovery: Automatically draft new repository knowledge
 
-For this requested A8 discovery only, after the existing provenance/adversarial screens and deduplication, automatically create an eligible **new absent** non-overwriting draft under `/bootstrap` 3a-bis for PR review. This automatic exception does not sit under the diff-and-confirm gate. It retains body provenance, scope, confidence, counterevidence, unresolved dependencies, draft-pending-review state, and semantic refresh trigger/result.
+For this requested A8 discovery only, after the existing provenance/adversarial screens and deduplication, automatically create an eligible **new absent** non-overwriting draft or project skill under `/bootstrap` 3a-bis. Run 3a's Resurrection guard first, so a skill removed since the last run is recorded before anything is written. This automatic exception does not sit under the diff-and-confirm gate. The Common Tasks line of a project skill written here is part of it. It retains body provenance, scope, confidence, counterevidence, unresolved dependencies, a wiki draft's draft-pending-review state, and semantic refresh trigger/result; a project skill carries no draft state.
 
 Recheck retained knowledge against changed explicit evidence/dependencies, including quiet callers outside recent activity. Renames, deletions, unavailable history, external state, and failed checks remain visible; path existence alone is not a semantic refresh. Any existing wiki entry, skill, map, or owner document changes only through the confirmed diff gate, preserving a historic verification date on downgrade and leaving unavailable rechecks unresolved.
 
@@ -190,24 +189,23 @@ Do NOT touch the Codebase Context or Repository Structure sections unless a stru
 
 ### 3b: Update TECH_DEBT.md
 
-For each resolved item found in Phase 2, propose deletion of its `## DEBT-NNN` block.
+For each resolved item found in Phase 2, propose deleting it: its `## DEBT-NNN` block, or its row where the register is a table.
 For each new item found, derive stable key `<area>::<claim-slug>` and compare its problem, consequence, and path/symbol scope with `## Dismissed proposals`. Suppress a matching dismissal. Reopen only for materially changed evidence, preserving the prior row and adding `Reopens dismissal: <key>` plus `Evidence delta: <specific change>` to the proposed active block.
 For each item whose recommended fix has changed, propose an update to the Recommended fix section.
 
 If the developer rejects a proposed new item, distinguish **Reject this run** from **Dismiss as not debt**. Only the latter, with a developer-supplied reason, appends a dismissal row (key, affected paths/symbols, evidence reviewed, date, reason). Never turn defer or silence into a dismissal, and never delete prior dismissal rows.
 
-Reminder: items are per-block — to remove a resolved item, delete its `## DEBT-NNN` block. To add a new item, follow the template at the top of TECH_DEBT.md.
+Reminder: items are `## DEBT-NNN` blocks — to remove a resolved item, delete its block; to add one, follow the template at the top of TECH_DEBT.md. A register that keeps its items as table rows instead (an older format, with IDs such as `TD-01`) stays a table: delete the row, and add a row in its columns with the next unused ID of its scheme.
 
 ### 3c: Re-confirm Known Hazard Areas
 
 `FRAMEWORK-CONTEXT.md > Known Hazard Areas` is the list the agent consults for blast radius before planning any change in a listed area — so a row that is wrong is worse than a row that is missing. Re-align it in three passes, then propose the result through the **same diff-and-confirm gate** as 3a and 3b.
 
-1. **Referential drift** — for every existing row, check that the paths named in `Area / file(s)` still resolve. A row pointing at a deleted, renamed, or extracted file is stale no matter how recently it was reviewed, and nothing else catches this: the session-start staleness warning reads only the `Reviewed` date. A path a `RENAMED` line names moved unchanged: replace it with its new path in that row without asking, keep the row's Status and `Reviewed`, and report it. List each other unresolved row and ask whether to re-point it at the current path or retire it.
-2. **New candidates** — from this run's Tier-1 architectural risks and any domain-invariant or security findings, identify hazards not already listed. Ask about each in the same form `/bootstrap` Phase 3d-bis uses:
-   > "I found a potential hazard in [Area / file]: [one plain sentence describing the specific risk]. Is this (a) a confirmed risk to track, (b) not actually a risk in this codebase, or (c) you're not sure?"
-3. **Ageing rows** — list rows whose `Reviewed` date is more than ~90 days old and ask the developer to re-confirm each.
+1. **Referential drift** — for every existing row, check that the paths named in `Area / file(s)` still resolve. A row pointing at a deleted, renamed, or extracted file is stale no matter how recently it was reviewed, and nothing else catches this: the session-start staleness warning reads only the `Reviewed` date. A path a `RENAMED` line names moved unchanged: replace it with its new path in that row without asking, keep the row's Status and `Reviewed`, and report it. List each other unresolved row and ask whether to point it at the current path or retire it, in words a developer who has not seen the table can follow: what the entry warned about and which path no longer exists.
+2. **New candidates** — from this run's Tier-1 architectural risks and any domain-invariant or security findings, identify hazards not already listed. Ask about each in the form `/bootstrap` Phase 3d-bis uses: a question that **stands alone** (that you are confirming the list of risky areas the agent checks before changing code, the file and lines, what could go wrong, what you saw that suggests it), answered by **Real risk, track it** (a), **Not a risk here** (b) or **Not sure** (c), never by a bare letter, each with what it does below (in the option's description where the tool has one, otherwise in the question), with a plain title such as "Risk 3/12" where the tool has a title field, and naming nothing by a table term or a label you coined.
+3. **Ageing rows** — list rows whose `Reviewed` date is more than ~90 days old and ask the developer to re-confirm each in that same stand-alone form, saying when it was last confirmed and restating it plainly rather than quoting its cells.
 
-Ask all three passes' questions at this one pause, one question per row or candidate — never several in one question. With a question tool, ask as many per call as it accepts, each offering its answers and "skip the rest — leave them as they are", and make the next call straight away; without one, number them in a single message with a "skip all — leave every row as it is" escape at the end. Map the answers to the same statuses `/bootstrap` writes:
+Ask all three passes' questions at this one pause, one question per row or candidate — never several in one question. Every one stands alone, takes a plain title where the tool has a title field, and offers its answers by their words with what each does. With a question tool, ask as many per call as it accepts, each offering its answers and "Skip the rest: change nothing more", and make the next call straight away; without one, number them in a single message with a "skip all — change nothing" escape at the end. Map the answers to the same statuses `/bootstrap` writes:
 
 - **(a) confirmed** → `Status = [VERIFIED]`, `Reviewed` = today in ISO `YYYY-MM-DD`
 - **(b) not a risk** → `Status = [REVIEWED: not a hazard — YYYY-MM-DD]` and `Reviewed` = the same date, today (keep the row — it is kept for auditability, not dropped)
@@ -216,6 +214,13 @@ Ask all three passes' questions at this one pause, one question per row or candi
 
 When writing or changing a row, keep the Status cell as bare text with no Markdown code delimiters,
 and require `Area / file(s)` to include at least one repository-root-relative path that resolves.
+
+For a credential committed to the repository (a key, token, password, connection string holding a secret, or private
+key in tracked content), `Area / file(s)` names only the **containing directory** with a trailing `/` (`config/`, `src/main/resources/`), never the file or line,
+and the Hazard cell names the kind of credential and the action (rotate it, remove it from history, load it from
+configuration), never the value, file, line or any fragment of it. Give the exact location to the developer in chat
+and in the question only; never write it to a file. A credential in a file at the repository root gets no row: give
+it in chat and in the question only, and list it in the final report as not recorded in `Known Hazard Areas`.
 
 **Do not upgrade an `[UNVERIFIED]` row yourself** — only the developer can, and only by answering its question. Never re-date a row the developer did not answer: `Reviewed` is the day the row was added, or a person last confirmed or dismissed it, and a fresh date on a row nobody answered manufactures precisely the false confidence this table exists to prevent. Keep the table tight (≤ ~12 rows); deeper items belong in TECH_DEBT.md.
 
@@ -234,28 +239,22 @@ list, record again.
 
 If any skill was added, removed, or updated, reconcile `AGENTS.md > Common Tasks` with the canonical
 `.claude/skills` inventory: drop the line of a skill that is no longer installed, and add an
-`origin: discovered` skill's line only after review, as its `## After review` paragraph names. The gate below rejects any legacy `.github/skills` shadow path.
+`origin: discovered` skill's line when it has none. A skill or reference file that still carries draft wording from an earlier version (a `DRAFT, pending PR review:` description, an `## After review` paragraph, a draft marker in a reference file) is the team's file: offer once, through the gate, to remove that wording and add its line, and leave its unresolved notes as they are. The gate below rejects any legacy `.github/skills` shadow path.
 
 ## Deterministic completion gate
 
-Run exactly one host-native framework check from the repository root:
+Run the framework check from the repository root:
 
-PowerShell 7 (`pwsh`, primary):
+PowerShell 7 (`pwsh`; Windows PowerShell 5.1 is not supported):
 
 ```powershell
 pwsh -NoProfile -File scripts/docs-sync-check.ps1
 ```
 
-Windows PowerShell 5.1 fallback (Windows without `pwsh`):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/docs-sync-check.ps1
-```
-
 PASS requires exit code 0 and the final line `All AI Tech Lead framework checks passed.`. Repair
 only artifacts this workflow changed, then rerun. If a remaining failure is outside this workflow's
-scope, report it and **do not claim completion**. If neither checker can execute or its result cannot
-be examined, report `CANT-VERIFY` with the reason and **do not claim completion**.
+scope, report it and **do not claim completion**. If the check cannot execute (no `pwsh`, say) or its result
+cannot be examined, report `CANT-VERIFY` with the reason and **do not claim completion**.
 
 ---
 
@@ -269,8 +268,9 @@ After all accepted changes are applied, output:
 - **TECH_DEBT items resolved**: list by ID and title
 - **TECH_DEBT items added**: list by ID and title
 - **Hazard areas re-confirmed**: rows verified, re-pointed, retired, or left unanswered this run (or "none")
+- **Credential follow-up**: when 3c added a row that records a credential committed to the repository (a password, key, token, or a connection string holding one), unless its Status is `[REVIEWED: not a hazard — …]`, ask: "`FRAMEWORK-CONTEXT.md > Known Hazard Areas` records a credential committed to this repository. Has it been revoked or rotated, and has whoever handles security incidents for your team been told? It stays readable in Git history until it is rotated, and this run recorded no security follow-up: a credential incident is handled by people, never written to `SECURITY_FINDINGS.md` automatically." One question covers every such row; it repeats no path, line or part of the value.
 - **Areas not re-analysed**: explicit list with reason (e.g., "unchanged since the baseline of <date>")
 - **Rebootstrap baseline**: each `PROFILE` line and the 3d `RECORDED` line, verbatim, or why none was recorded; each 3d `EMPTY` path with its `TECH_DEBT.md` item; each claim 3d left out because its change was not applied
-- **Repository knowledge drafts and refresh**: new drafts, skipped duplicates/owner-routed items, changed evidence/dependency sources (including quiet callers), semantic refresh results, preserved verification dates, and unresolved/deleted/unavailable sources
+- **Repository knowledge drafts and refresh**: new wiki drafts and project skills (each skill with the plain-language line and the keep-or-remove sentence `/bootstrap`'s report and pull-request entry give), skipped duplicates/owner-routed items, changed evidence/dependency sources (including quiet callers), semantic refresh results, preserved verification dates, and unresolved/deleted/unavailable sources
 - **Declined recipes recorded**: list any `## Declined recipe:` blocks appended to `LEARNINGS.md` this run by the resurrection guard (or "none")
 - **Deterministic completion gate**: command run and PASS, failure, or CANT-VERIFY result.

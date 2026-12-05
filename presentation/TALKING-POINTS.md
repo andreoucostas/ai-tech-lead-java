@@ -13,11 +13,12 @@ You're presenting to two audiences. Use the **same deck**, but change emphasis a
 
 | Audience | Length | Lead with | Go light on | Skip if short |
 |----------|--------|-----------|-------------|---------------|
-| **Tech leads** (decision) | 20–25 min | Governance, enforcement (7), impact (10), tradeoffs (13), the ask (14) | Live workflow detail | 9 (developer detail) |
+| **Tech leads** (decision) | 20–25 min | Governance, enforcement (7), the current-state snapshot (10), tradeoffs (13), the ask (14) | Live workflow detail | 9 (developer detail) |
 | **Teams** (enablement) | 15–20 min | Daily workflow (9), what's enforced (6–7), demo | Governance/audit, ROI | 8, 13 |
 
-> **Golden rule:** to leads, you're selling *governance + measurable impact*. To teams, you're selling
-> *less friction + fewer review cycles*, and being honest about the constraints.
+> **Golden rule:** to leads, you're selling *governance they can inspect*. To teams, you're selling
+> *a plan they approve before code and guardrails that catch slips early* (design intent), and being
+> honest about the constraints. Do not promise speed or fewer review cycles: nothing measured supports either.
 
 ---
 
@@ -37,8 +38,8 @@ You're presenting to two audiences. Use the **same deck**, but change emphasis a
 These mirror the in-deck speaker notes (press **N**), collected here for printing or rehearsal.
 
 ### 1 · Title
-- Open: *"AI is already writing a meaningful share of our code. This is how we make sure it writes
-  **our** code, to **our** standards — and how we prove it."*
+- Open: *"AI is already writing a meaningful share of our code. This gives it **our** standards,
+  adds bounded machine backstops, and makes the remaining gaps explicit."*
 - Frame the two audiences and that this is rails over the tools we already use, not a new tool.
 
 ### 2 · The shift
@@ -55,7 +56,7 @@ These mirror the in-deck speaker notes (press **N**), collected here for printin
 - Hammer **"authored once."** Everything hangs off one file.
 
 ### 5 · One source of truth
-- AGENTS.md → read by every tool (Claude Code through a `CLAUDE.md` import). We maintain **one** rule set and project it.
+- AGENTS.md → read by every tool (Claude Code through the `.claude/rules/framework.md` import). We maintain **one** rule set and project it.
 - The **CI drift check** is what stops this rotting in six months.
 
 ### 6 · Four pillars
@@ -72,24 +73,24 @@ These mirror the in-deck speaker notes (press **N**), collected here for printin
   and secrets; shell/terminal writes and unavailable hooks remain blind spots.
 - Subagents review; wired CI can block drift and configured architecture violations; supported hooked
   editor events append mutable local telemetry.
-- **Bitbucket:** guardrails run in Bamboo/Jenkins on self-hosted Windows agents and post to PRs via
-  Code Insights. Copilot coding-agent cloud hooks are unsupported.
+- **Bitbucket:** guardrails run in Bamboo/Jenkins on self-hosted Windows agents and gate PRs as a
+  required build. Copilot coding-agent cloud hooks are unsupported.
 - Punchline: **rules that aren't enforced are just suggestions.**
 
 ### 8 · For tech leads
 - The framework **amplifies you** — your standards at machine scale and consistency.
 - Honest cost: **you own AGENTS.md.** It's small and budgeted, drift-checked, but it's a living doc.
-- Land it: less review time on "you forgot a timeout on that call," more on "is this the right design."
+- Land it: less review time on "you forgot a timeout on that call," more on "is this the right design." (design intent)
 
 ### 9 · For developers  *(teams' core slide)*
 - Lead with what's easier: slash commands run the workflow; skills auto-trigger; the AI already knows
-  our conventions; guardrails catch slips before review.
+  our conventions; guardrails catch slips before review (design intent).
 - Then the constraints, framed as rails: state intent, don't silence failures, SOLID/leanness enforced.
 - **Demo idea:** run `/feature` on a small change live — plan → verified subtasks → self-review.
 - Pre-empt "enforced on a deadline?": yes, friction is cheaper than cleanup — but there's a documented
   escape hatch for genuine hotfixes.
 
-### 10 · Measurable impact  *(the differentiator)*
+### 10 · Inspect, don't overclaim  *(credibility)*
 - `scripts/metrics.ps1` reports a descriptive current-state scorecard of the codebase on request.
 - It is a snapshot only. There is no before/after arm and no behavioral A/B to claim from it.
 - Be honest about **stochasticity**: read distributions, not single runs.
@@ -98,7 +99,7 @@ These mirror the in-deck speaker notes (press **N**), collected here for printin
 ### 11 · Fits our environment
 - Kills the "but we're on local Bitbucket, not GitHub cloud" objection up front.
 - GitHub Actions / Copilot cloud agent / Rovo Dev are **not** required. Supported execution is
-  Windows-only: PowerShell 7 primary, native Windows PowerShell 5.1 fallback.
+  Windows-only, under PowerShell 7 (Windows PowerShell 5.1 is not supported).
 - VS Code hooks depend on the harness (Local: Preview, on by default; Copilot: both hook files run), can be turned off by the organization, and the full lifecycle remains uncertified;
   use the actual-host canaries before claiming the hooks are live.
 
@@ -112,8 +113,7 @@ These mirror the in-deck speaker notes (press **N**), collected here for printin
 - Name the costs yourself — it disarms skeptics who've seen silver-bullet pitches.
 - Token cost: managed (cheap agents for cheap checks, heavy model only where it matters, tight base
   file). Discipline cost: the friction is the point. Learning curve: a handful of commands.
-- ROI line: cost is tokens + discipline; return is consistency, fewer review cycles, a **measurable**
-  quality delta.
+- ROI line: cost is tokens + discipline; return is consistency you can inspect (design intent). No saving in time or review cycles has been measured.
 
 ### 14 · The ask
 - Small and concrete: **one repo, one sprint, then we look at the numbers.**
@@ -124,9 +124,9 @@ These mirror the in-deck speaker notes (press **N**), collected here for printin
 ## Anticipated questions & answers
 
 **"Does this lock us into Claude / one vendor?"**
-No. The source is `AGENTS.md`, the open standard, and Copilot's digest is generated from it.
+No. The source is `AGENTS.md`, the open standard.
 Supported Copilot agent surfaces, GitHub code review, Codex, and Cursor read `AGENTS.md`; Claude
-Code reads it through a `CLAUDE.md` import. Gemini and Aider can join when configured for the
+Code reads it through the `.claude/rules/framework.md` import. Gemini and Aider can join when configured for the
 appropriate carrier, so changing assistants does not require rewriting the rules.
 
 **"We already have a coding-standards doc. How is this different?"**
@@ -136,14 +136,19 @@ time, CI fails on drift, and the standards travel with the repo into the AI's co
 **"What does it cost us in AI spend?"**
 More context per turn, but actively managed: cheaper models handle cheap checks, the expensive model
 runs only where it matters, and the per-turn base file is budgeted and prompt-cache-stable.
+Measured on the .NET edition, on one task type: at three repository sizes, 6 runs each, the framework answer
+was good 6 of 6 and the bare agent's 0 of 6, at about 2.2 to 2.6 times the cost per run. Not measured on Java.
 
 **"Will it slow developers down?"**
-Up front, slightly — new commands and enforced discipline. Net, it's faster: less prompting (the AI
-knows our conventions), fewer review round-trips (guardrails catch slips early), and consistent output.
+Yes, somewhat, and we have not measured a net saving: in two comparison runs on the .NET edition, on one
+task each (one void, one no detectable difference), the framework runs took longer; Java was not measured. You pay minutes per change for
+the plan gate, and for `/review` when you ask for it. You get a plan you approve before code (seen in one
+team's sessions, not with this edition: most plans opened with Done-when lines and were answered before code) and guardrails
+(design intent).
 
 **"Can it run on our Bitbucket Data Center / behind the firewall?"**
-Yes — on supported Windows hosts. CI uses Bamboo/Jenkins Windows agents plus Bitbucket Code
-Insights. Copilot coding-agent cloud hook execution is unsupported.
+Yes — on supported Windows hosts. CI uses a required build on Bamboo/Jenkins Windows agents.
+Copilot coding-agent cloud hook execution is unsupported.
 
 **"How do we know it actually helps?"**
 `scripts/metrics.ps1` reports current-state metrics for discussion. `/adopt` does not run it
@@ -151,7 +156,7 @@ automatically, and nothing in the output supports a comparative claim.
 
 **"What's the maintenance burden?"**
 Mainly keeping AGENTS.md current as conventions evolve — kept under a 16 KB budget, with drift
-checks that flag when the Copilot digest or docs fall behind. The tech lead owns it; it's a first-class artifact.
+checks that flag when the docs fall behind. The tech lead owns it; it's a first-class artifact.
 
 **"What if someone needs to ship a hotfix right now?"**
 The Boy Scout / cleanup rules have a documented skip for hotfixes and incidents; unrelated deferred

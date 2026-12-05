@@ -34,9 +34,9 @@ After three months of this, every actively-developed area is cleaner, better-tes
 ## Two-Tier Architecture
 
 ### Tier 1 — Directed (agent-mode reasoning)
-**Files**: `AGENTS.md` (authored single source of truth), `CLAUDE.md` (Claude Code stub that imports it), plus optional `.github/instructions/*.instructions.md` for path-scoped rules
+**Files**: `AGENTS.md` (authored single source of truth), `.claude/rules/framework.md` (the framework's two-line bridge that gives Claude Code `AGENTS.md` and the rules), plus optional `.github/instructions/*.instructions.md` for path-scoped rules
 
-Supported GitHub Copilot agent surfaces, GitHub code review, Codex, and Cursor load `AGENTS.md` directly; Claude Code loads it, and the framework rules, through the `CLAUDE.md` imports. Gemini defaults to `GEMINI.md`, and Aider sees these rules only when explicitly configured to read them. Conventions, architecture, common tasks, agentic workflow. When a developer types a natural language request, the agent follows the applicable carrier and workflow automatically. Per-developer working preferences live in Claude Code's persistent memory, not in AGENTS.md.
+Supported GitHub Copilot agent surfaces, GitHub code review, Codex, and Cursor load `AGENTS.md` directly; Claude Code loads it, and the framework rules, through the `.claude/rules/framework.md` imports. Gemini defaults to `GEMINI.md`, and Aider sees these rules only when explicitly configured to read them. Conventions, architecture, common tasks, agentic workflow. When a developer types a natural language request, the agent follows the applicable carrier and workflow automatically. Per-developer working preferences live in Claude Code's persistent memory, not in AGENTS.md.
 
 ### Tier 2 — Explicit (workflow commands)
 **Files**: `.claude/commands/*.md` (canonical), `.agents/skills/*/SKILL.md` (Copilot skill wrappers)
@@ -92,8 +92,9 @@ Developer types: "add export button to dashboard"
 Every rule reaches the agent in one of three ways, and they are not equally strong:
 
 - **Enforced by a hook:** a script runs on an event and the client acts on its result, whatever the
-  model would prefer: a write that adds a warning suppression or a hardcoded secret is blocked, a
-  compile error after a write is shown to the agent. This holds only where the client runs hooks
+  model would prefer: a write that adds a warning suppression or a credential in a format
+  `docs/enforcement-surfaces.md` lists is blocked, a compile error after a write is shown to the
+  agent. This holds only where the client runs hooks
   (native Windows, with PowerShell, in a client and version that fires that event) and only for
   writes made through the editor or file tools; a shell command that writes a file is not inspected.
 - **Instructed:** the framework rules and `AGENTS.md` are loaded into the agent's context and it is
@@ -111,13 +112,15 @@ cloud coding agent runs no hooks, and Linux, WSL and macOS are not supported.
 
 - **Setup:** one install commit, then one `/bootstrap` (or `/adopt`) session per repository, plus the
   time to review the `AGENTS.md` it writes. Each developer runs `scripts/framework-doctor.ps1` once.
-- **Platform:** Windows; Git; PowerShell 7, or Windows PowerShell 5.1; Claude Code 2.1.141 or newer,
-  or GitHub Copilot in VS Code or Copilot CLI.
+- **Platform:** Windows; Git; PowerShell 7 (Windows PowerShell 5.1 is not supported); Claude Code 2.1.332 or newer,
+  or GitHub Copilot in VS Code or Copilot CLI, at a version listed under
+  [Supported hosts](enforcement-surfaces.md#supported-hosts).
 - **Every session:** `AGENTS.md` and the framework rules load on every turn. `/bootstrap` keeps the
   sections it writes to about 6 KB and the whole file under 16 KB; the session preload and the
   per-prompt workflow rules add a little more.
-- **Every change:** the plan gate waits for your go-ahead, and `/review` runs several reviewers in
-  parallel (three of them on Haiku). That is slower than accepting the first draft, by design.
+- **Every change:** the plan gate waits for your go-ahead. **When you ask for it** (`Go ahead, with
+  review`, or `/review`), several reviewers run in parallel (three of them on Haiku); that is slower
+  than accepting the first draft, by design. Nothing starts them unasked.
 - **Ongoing:** someone keeps `AGENTS.md` true and applies updates with
   [upgrade-checklist.md](upgrade-checklist.md), which also describes removing the framework.
 
@@ -141,7 +144,7 @@ cloud coding agent runs no hooks, and Linux, WSL and macOS are not supported.
   `.claude/commands/` (`feature.md`, `fix.md`, `review.md`, `bootstrap.md`) and the reviewers in
   `.claude/agents/`.
 - Run `pwsh -NoProfile -File scripts/docs-sync-check.ps1` in a bootstrapped repository: it checks that
-  `AGENTS.md` is populated and within budget, that `CLAUDE.md` imports it, and that project skills are
+  `AGENTS.md` is populated and within budget, that `.claude/rules/framework.md` delivers it, and that project skills are
   in one place.
 - Pipe a sample event into a hook to see its output, for example a write that adds a suppression into
   `.claude/hooks/guard.ps1`, which should exit 2. That proves the script, not that your client runs it;

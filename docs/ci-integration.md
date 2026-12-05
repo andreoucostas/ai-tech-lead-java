@@ -10,6 +10,8 @@ any human, any `--no-verify` — is your CI server.
 its own CI (Bamboo, Jenkins, TeamCity — whatever the team already runs) that must pass before a
 PR can merge.** This document is the recipe. It assumes Bitbucket Data Center; on GitHub the
 shipped `docs-sync-check.yml` workflow already does the equivalent.
+Nothing else runs that workflow: in a repository not on GitHub, delete
+`.github/workflows/docs-sync-check.yml` and commit that; framework updates then leave it deleted.
 
 ## What the required build must run
 
@@ -25,14 +27,12 @@ It also runs `hazard-check`, validating hazard-table Status tokens, Reviewed dat
 
 ```powershell
 pwsh -NoProfile -File scripts/docs-sync-check.ps1
-# Fallback when PowerShell 7 is unavailable:
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/docs-sync-check.ps1
 ```
 
-Execution is supported on Windows only. PowerShell 7 is primary and native Windows PowerShell 5.1
-is the fallback. Exit `0` = pass, non-zero = fail,
+Execution is supported on Windows only, under PowerShell 7 (`pwsh`), so every CI agent that runs it
+needs PowerShell 7 (`winget install --id Microsoft.PowerShell`). Exit `0` = pass, non-zero = fail,
 findings printed to stdout. It verifies the framework itself is healthy: adoption completed (no
-`adoption-pending.json`), `AGENTS.md` bootstrapped, `CLAUDE.md` importing it,
+`adoption-pending.json`), `AGENTS.md` bootstrapped and delivered to Claude Code by `.claude/rules/framework.md`,
 version stamps in sync, PowerShell hook registrations and BOM intact (via
 `template-checks`).
 
@@ -102,8 +102,7 @@ the reported Bamboo build key.
 One plan, one job, two script tasks (order matters — fail fast on framework state):
 
 - **Task 1 (Script)**: on a self-hosted Windows agent, invoke
-  `pwsh -NoProfile -File scripts/docs-sync-check.ps1` (or native Windows PowerShell 5.1 using the
-  fallback command above).
+  `pwsh -NoProfile -File scripts/docs-sync-check.ps1`; the agent needs PowerShell 7.
 - **Task 2 (Script)**: the exact applicable commands from `AGENTS.md > Conventions > Verification
   Commands` whose execution policy permits this CI context. If it says `not available` or marks a
   command manual/CI-only without an established controlled CI target, omit that command and record
@@ -149,7 +148,9 @@ feeds the required-builds merge check.
 ## Recommended alongside (not part of the required build)
 
 - **Native secret scanning** — Bitbucket DC 8.12+ ships push-time secret scanning; a project
-  admin can enable blocking mode. Zero custom code; covers every push including `--no-verify`.
+  admin can enable blocking mode. Zero custom code; covers every push including `--no-verify`. The write
+  guard reads only the commonest hardcoded-password shapes; the forms it leaves to this scanner are listed
+  under "What the secrets floor matches" in `docs/enforcement-surfaces.md`.
 - **Code Insights** — optionally publish leg 1/leg 2 verdicts to the PR view via the REST API
   (`/rest/insights/1.0/...`). Cosmetic on top of required builds, not a substitute.
 - **Renovate / Semgrep or SonarQube** — dependency and SAST scanning, each only for the ecosystems and
@@ -160,7 +161,8 @@ feeds the required-builds merge check.
 
 Semantic standards — Leanness, SOLID beyond dependency direction, test *quality* beyond what the
 static analyzers catch — have no deterministic check. They are enforced by `/review` +
-`/security-gate` before push and by human PR review. The required build is the floor, not the
+`/security-gate` before push, by human PR review and, where a team runs one, by its own reviewer in
+CI. The required build is the floor, not the
 ceiling; see `docs/enforcement-surfaces.md` for the full guaranteed-vs-instructed matrix.
 
 **Reviewing a pull request locally:** run `git fetch origin`, check out the pull request's source
@@ -170,3 +172,22 @@ checkout lets `/review`'s verification run on that code. For a pull request from
 `git remote add fork <fork-url>` and `git fetch fork`, then `git switch --detach fork/<source>`
 instead. Copilot CLI may run its own built-in review for `/review`; there, ask for this framework's
 review skill by name.
+
+**Reviewing unattended:** when a pipeline runs `/review` as a one-shot command, use
+`claude -p --output-format json` and parse that JSON: other formats can print an earlier reply, and
+the raw JSON holds the review as one escaped string. Fail the step on a non-zero exit, on `is_error`
+true, and unless the `result` string has exactly one line starting `### Verdict:` that, trimmed of
+trailing white space (CR included), starts `### Verdict: APPROVE`, ends `missing: none` and has no
+`REQUEST CHANGES` in any letter case. `CANNOT EXAMINE` and a missing verdict or reviewer all fail.
+
+**Running your own reviewer in CI:** a team can run its own AI reviewer on each pull request, in
+place of or beside the unattended `/review` above; the required build replaces neither. Point it at, or let it
+start from, the files that describe this repository: `AGENTS.md` (conventions, verification
+commands, the decisions index), `FRAMEWORK-CONTEXT.md` (the risky areas to check before changing
+code, shared libraries), `TECH_DEBT.md`, `SECURITY_FINDINGS.md`, `LEARNINGS.md`,
+`docs/architecture-decisions.md`, `docs/wiki/` from its `INDEX.md`, the project skills under
+`.claude/skills/`, and `.github/instructions/framework-rules.instructions.md`: the rules the
+author's agent worked under, so the reviewer does not ask for what they told it not to write. It can
+leave out the framework's own files, which describe the framework and not this codebase:
+`CHANGELOG.md`, the commands, reviewers and hooks under `.claude/` and `.agents/`, and the other
+guides in `docs/`. Not measured: what reading those costs a reviewer or does to its comments.

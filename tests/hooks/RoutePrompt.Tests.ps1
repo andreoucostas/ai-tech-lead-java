@@ -71,6 +71,22 @@ It 'route-prompt.ps1 both surfaces -> plan gate asks first with the tech-lead li
     Assert ($k.Out -match 'ASK FIRST' -and $k.Out -match 'at most five' -and $k.Out -match 'marked unverified') 'Claude plan gate lacks ask-first, the cap or the evidence tag'
 }
 
+It 'route-prompt.ps1 both surfaces -> plan gate lets only a change you can name as one line skip the wait' {
+    $c = Invoke-Hook $rpPs (New-CopilotPrompt 'refactor the three order classes')
+    $o = $c.Out | ConvertFrom-Json
+    Assert ($o.additionalContext -match 'name the one line you will change') 'Copilot plan gate lacks the one-line clause'
+    $k = Invoke-Hook $rpPs (New-ClaudePrompt 'refactor the three order classes')
+    Assert ($k.Out -match 'name the one line you will change') 'Claude plan gate lacks the one-line clause'
+}
+
+It 'route-prompt.ps1 both surfaces -> plan gate tells Copilot to ask for the go-ahead in the reply text, not the question tool' {
+    $c = Invoke-Hook $rpPs (New-CopilotPrompt 'refactor the three order classes')
+    $o = $c.Out | ConvertFrom-Json
+    Assert ($o.additionalContext -match 'On Copilot, ask for the go-ahead in your reply''s text under the plan, not through the question tool\. Then WAIT') 'Copilot plan gate lacks the text go-ahead sentence'
+    $k = Invoke-Hook $rpPs (New-ClaudePrompt 'refactor the three order classes')
+    Assert ($k.Out -match 'On Copilot, ask for the go-ahead in your reply''s text under the plan, not through the question tool\. Then WAIT') 'Claude plan gate lacks the text go-ahead sentence'
+}
+
 # --- Security overlay reaches the Copilot shape ---
 It 'route-prompt.ps1 Copilot event -> security overlay for payment prompt' {
     $r = Invoke-Hook $rpPs (New-CopilotPrompt 'implement payment processing')
@@ -205,6 +221,82 @@ It 'route-prompt.ps1 answer-only question -> no rails (both surfaces)' {
     }
 }
 
+# --- An approval or a plain question is not new work; a sensitive word inside another word is not a sensitive surface ---
+It 'route-prompt.ps1 approval opening -> no routed intent (both surfaces)' {
+    foreach ($evt in (New-ClaudePrompt 'yes, go ahead and implement the plan'), (New-CopilotPrompt 'yes, go ahead and implement the plan')) {
+        $r = Invoke-Hook $rpPs $evt
+        Assert ($r.Exit -eq 0 -and [string]::IsNullOrWhiteSpace($r.Out)) "an approval must be a no-op, got exit $($r.Exit) output: $($r.Out)"
+    }
+}
+It 'route-prompt.ps1 approval followed by a new request keeps its routing (both surfaces)' {
+    $cases = @(
+        @{ P = 'ok, now add an endpoint that returns orders'; I = 'feature'; Overlay = $false },
+        @{ P = 'proceed with the refactor of OrderService'; I = 'refactor'; Overlay = $false },
+        @{ P = 'looks good, now write tests for the payment service'; I = 'test'; Overlay = $true },
+        @{ P = 'go ahead and add a field to Customer'; I = 'feature'; Overlay = $false }
+    )
+    foreach ($c in $cases) {
+        foreach ($evt in (New-ClaudePrompt $c.P), (New-CopilotPrompt $c.P)) {
+            $r = Invoke-Hook $rpPs $evt
+            Assert ($r.Exit -eq 0 -and $r.Out -match ('## Routed intent: `' + $c.I + '`')) "expected intent $($c.I) for: $($c.P); got exit $($r.Exit) output: $($r.Out)"
+            if ($c.Overlay) { Assert ($r.Out -match 'Security-sensitive surface detected') "no security overlay for: $($c.P)" }
+        }
+    }
+}
+It 'route-prompt.ps1 bare approvals and plan references stay no-ops (both surfaces)' {
+    foreach ($p in 'yes', 'ok, do it', 'lgtm, proceed', 'yes, go ahead and implement the plan') {
+        foreach ($evt in (New-ClaudePrompt $p), (New-CopilotPrompt $p)) {
+            $r = Invoke-Hook $rpPs $evt
+            Assert ($r.Exit -eq 0 -and [string]::IsNullOrWhiteSpace($r.Out)) "an approval must be a no-op for: $p; got exit $($r.Exit) output: $($r.Out)"
+        }
+    }
+}
+It 'route-prompt.ps1 question with an imperative word mid-sentence -> no routed intent' {
+    foreach ($q in 'What does the build pipeline do?', 'Can you explain why the build fails?', 'When can we build the release?', 'Can I add a field without a migration?') {
+        $r = Invoke-Hook $rpPs (New-ClaudePrompt $q)
+        Assert ($r.Exit -eq 0 -and [string]::IsNullOrWhiteSpace($r.Out)) "a question must be a no-op for: $q; got exit $($r.Exit) output: $($r.Out)"
+    }
+}
+It 'route-prompt.ps1 polite request phrased as a question -> plan gate (both surfaces)' {
+    $cases = @(
+        @{ P = 'Would you add a retry to the HTTP client?'; I = 'feature' },
+        @{ P = 'Can we fix the rounding bug in the totals?'; I = 'fix' },
+        @{ P = 'Hi, could you kindly fix the null reference in OrderService?'; I = 'fix' },
+        @{ P = 'Can you help me add tests for the date parser?'; I = 'test' },
+        @{ P = 'Is it possible to add paging to the orders endpoint?'; I = 'feature' }
+    )
+    foreach ($c in $cases) {
+        foreach ($evt in (New-ClaudePrompt $c.P), (New-CopilotPrompt $c.P)) {
+            $r = Invoke-Hook $rpPs $evt
+            Assert ($r.Exit -eq 0 -and $r.Out -match ('## Routed intent: `' + $c.I + '`') -and $r.Out -match 'Plan gate') "expected intent $($c.I) with the plan gate for: $($c.P); got exit $($r.Exit) output: $($r.Out)"
+        }
+    }
+}
+It 'route-prompt.ps1 concurrency does not match currency -> no security overlay' {
+    $r = Invoke-Hook $rpPs (New-ClaudePrompt 'fix the concurrency bug in the cache')
+    Assert ($r.Exit -eq 0 -and $r.Out -match '## Routed intent: `fix`') 'the fix prompt stopped routing'
+    Assert ($r.Out -notmatch 'Security-sensitive surface detected') 'concurrency got the security overlay'
+}
+It 'route-prompt.ps1 StringTokenizer does not match token -> no security overlay' {
+    $r = Invoke-Hook $rpPs (New-ClaudePrompt 'add a StringTokenizer to the CSV line parser')
+    Assert ($r.Exit -eq 0 -and $r.Out -notmatch 'Security-sensitive surface detected') 'StringTokenizer got the security overlay'
+}
+It 'route-prompt.ps1 load balancer does not match balance -> no security overlay' {
+    $r = Invoke-Hook $rpPs (New-ClaudePrompt 'why is the load balancer health check red?')
+    Assert ($r.Exit -eq 0 -and $r.Out -notmatch 'Security-sensitive surface detected') 'load balancer got the security overlay'
+}
+It 'route-prompt.ps1 imperative after can you still routes with the overlay' {
+    $r = Invoke-Hook $rpPs (New-ClaudePrompt 'can you fix the login bug?')
+    Assert ($r.Exit -eq 0 -and $r.Out -match '## Routed intent: `fix`') 'a polite fix request stopped routing'
+    Assert ($r.Out -match 'Security-sensitive surface detected') 'the login prompt lost the security overlay'
+}
+It 'route-prompt.ps1 token, tokens and access_token still get the security overlay' {
+    foreach ($q in 'rotate the refresh token', 'expire the tokens after an hour', 'validate the access_token claim', 'validate the id_token') {
+        $r = Invoke-Hook $rpPs (New-ClaudePrompt $q)
+        Assert ($r.Exit -eq 0 -and $r.Out -match 'Security-sensitive surface detected') "no security overlay for: $q"
+    }
+}
+
 # --- Copilot single-entry composition drains Boy Scout delivery behind the surface gate ---
     It 'route-prompt.ps1 Copilot routing + queue -> one payload, routing first, queue consumed once' {
         $fixture = New-RoutePromptFixture
@@ -293,4 +385,97 @@ It 'route-prompt.ps1 answer-only question -> no rails (both surfaces)' {
         } finally { Remove-Item -LiteralPath $fixture.Dir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
+# --- VS Code's Copilot harness drops the prompt hook's output on a session's first prompt, so session-start routes it ---
+It 'session-start.ps1 Copilot initialPrompt -> its rails after the preload, queue left; no initialPrompt or Claude Code -> unchanged' {
+    $fixture = New-RoutePromptFixture
+    $ss = Copy-HookInto (Join-Path $hooks 'session-start.ps1') $fixture.Repo
+    $queue = Join-Path $fixture.Repo '.claude\.state\boy-scout-queue'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $queue) -Force | Out-Null
+    [IO.File]::WriteAllText($queue, 'B476_QUEUE_SENTINEL')
+    $first = 'Add a payment endpoint to CheckoutController'
+    try {
+        $r = Invoke-Hook $ss (@{ source = 'new'; initialPrompt = $first; sessionId = 's'; timestamp = 1 } | ConvertTo-Json -Compress)
+        Assert ($r.Exit -eq 0) "exit $($r.Exit): $($r.Err)"
+        $o = $r.Out | ConvertFrom-Json
+        foreach ($ctx in $o.additionalContext, $o.hookSpecificOutput.additionalContext) {
+            Assert ($ctx.StartsWith('## Session preload')) "the preload must come first: $ctx"
+            Assert ($ctx -match 'Routed intent: `feature`' -and $ctx -match 'Plan gate' -and $ctx -match 'Security-sensitive surface detected') "the first prompt's rails or overlay are missing: $ctx"
+        }
+        Assert ($o.additionalContext -notmatch 'B476_QUEUE_SENTINEL' -and (Test-Path -LiteralPath $queue)) 'session-start took the Boy Scout queue from the prompt hook'
+        $none = Invoke-Hook $ss '{"source":"new","timestamp":1}'
+        Assert (($none.Out | ConvertFrom-Json).additionalContext -notmatch 'Routed intent') 'an event without initialPrompt was routed'
+        $claude = Invoke-Hook $ss (@{ hook_event_name = 'SessionStart'; initialPrompt = $first } | ConvertTo-Json -Compress)
+        $plain = Invoke-Hook $ss '{"hook_event_name":"SessionStart"}'
+        Assert ($claude.Exit -eq 0 -and $claude.Out -eq $plain.Out -and $claude.Out -notmatch 'Routed intent') "Claude Code's output changed: $($claude.Out)"
+    } finally { Remove-Item -LiteralPath $fixture.Dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# --- A change asked for in plain words gets the `change` intent: plan gate, no workflow rails ---
+function Get-RouteContext { param($Surface, $Prompt)
+    if ($Surface -eq 'Claude') { return (Invoke-Hook $rpPs (New-ClaudePrompt $Prompt)).Out }
+    $o = (Invoke-Hook $rpPs (New-CopilotPrompt $Prompt)).Out
+    if ([string]::IsNullOrWhiteSpace($o)) { return '' }
+    return ($o | ConvertFrom-Json).additionalContext
+}
+It 'route-prompt.ps1 both surfaces -> a plain-worded multi-file change routes as change with the plan gate and no workflow rails' {
+    foreach ($prompt in 'Change PricingClient, ShippingClient and TaxClient so they are async, and update their callers.', 'Address ORD-812: orders over the limit are accepted.') {
+        foreach ($surface in 'Claude', 'Copilot') {
+            $ctx = Get-RouteContext $surface $prompt
+            Assert ($ctx -match 'Routed intent: `change`') "$surface '$prompt': change intent header missing"
+            Assert ($ctx -match 'Plan gate' -and $ctx -match 'ASK FIRST') "$surface '$prompt': plan gate missing"
+            Assert ($ctx -notmatch 'Diagnose root cause first' -and $ctx -notmatch 'Design check first' -and $ctx -notmatch 'green baseline') "$surface '$prompt': fix/feature/refactor rails present"
+        }
+    }
+}
+It 'route-prompt.ps1 both surfaces -> a polite plain-worded change routes the same' {
+    foreach ($surface in 'Claude', 'Copilot') {
+        $ctx = Get-RouteContext $surface 'Could you update the retry count in PaymentsClient to 5'
+        Assert ($ctx -match 'Routed intent: `change`' -and $ctx -match 'Plan gate') "$surface polite form not routed as change"
+    }
+}
+It 'route-prompt.ps1 both surfaces -> questions, approvals and requests that already route are not turned into change' {
+    foreach ($surface in 'Claude', 'Copilot') {
+        foreach ($silent in 'What does the build do?', 'yes, go ahead', 'Should we move this to another project?') {
+            Assert ((Get-RouteContext $surface $silent) -notmatch 'Routed intent') "$surface '$silent' was routed"
+        }
+        foreach ($case in @(@('Refactor the order classes', 'refactor'), @('Add an endpoint for refunds', 'feature'), @('Fix the crash on startup', 'fix'))) {
+            $ctx = Get-RouteContext $surface $case[0]
+            Assert ($ctx -match ('Routed intent: `' + $case[1] + '`') -and $ctx -notmatch 'Routed intent: `change`') "$surface '$($case[0])' no longer routes as $($case[1])"
+        }
+    }
+}
+
+# A request to build or fix is not a design request because it holds a design word, and a design question is one
+# whatever verb it lacks (read 2026-12-04 on the shipped hook: six of nine such requests misrouted).
+It 'route-prompt.ps1 both surfaces -> design routes a design question and leaves a build or fix request its own workflow' {
+    foreach ($surface in 'Claude', 'Copilot') {
+        foreach ($case in @(
+                @('Implement the design the team agreed in ORD-812.', 'feature'),
+                @('Fix the approach to caching in PriceCache, it throws on a miss.', 'fix'),
+                @('Add a refund endpoint. How would you handle a double refund?', 'feature'),
+                @('Refactor the order classes; what are the trade-offs?', 'refactor'),
+                @('Use the design the architect proposed and build the endpoint.', 'feature'),
+                @('Follow the design in ORD-9 and add the export.', 'feature'),
+                @('Let''s go ahead and design a fix for the export.', 'design'),
+                @('Design a retry policy for the pricing client.', 'design'),
+                @('Redesign the checkout flow.', 'design'),
+                @('Please design the export of invoices.', 'design'),
+                @('Should we use an outbox or direct publish for order events?', 'design'),
+                @('Compare two options for paging the orders list and recommend one.', 'design'),
+                @('Propose an architecture for exporting invoices.', 'design'),
+                @('Spike: evaluate moving reports to a background job.', 'design'),
+                @('How should I structure the refund flow?', 'design'),
+                @('Write a design doc for the retry policy.', 'design'),
+                @('Draft a design for the invoice export.', 'design'),
+                @('Create a design-system button component.', 'feature'),
+                @('Create the design tokens file for the theme.', 'feature'),
+                @('What are the pros and cons of caching prices in memory?', 'design'))) {
+            $ctx = Get-RouteContext $surface $case[0]
+            Assert ($ctx -match ('Routed intent: `' + $case[1] + '`')) "$surface '$($case[0])' did not route as $($case[1])"
+        }
+        foreach ($silent in 'Should we move this to another project?', 'What does the design document say about retries?') {
+            Assert ((Get-RouteContext $surface $silent) -notmatch 'Routed intent') "$surface '$silent' was routed"
+        }
+    }
+}
 exit (Write-TestSummary 'RoutePrompt.Tests (surface shapes)')

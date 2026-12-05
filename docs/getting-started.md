@@ -9,8 +9,8 @@ install commit to your first reviewed fix. What every command and file does is i
 The install is one commit in your repository; nothing outside it changed.
 
 - **`AGENTS.md`** at the root holds your repository's conventions; every AI tool here follows it.
-  Until step 2 it is a template. **`CLAUDE.md`** only imports it, and the framework's own rules,
-  for Claude Code.
+  Until step 2 it is a template. **`.claude/rules/framework.md`** only imports it, and the framework's own rules,
+  for Claude Code; there is no `CLAUDE.md`.
 - **`.claude/`, `.agents/` and `.github/`** hold the workflows, specialist reviewers, skills and
   hooks. The framework replaces them on every update, so do not edit them.
 - **`docs/`** holds these guides, plus `docs/architecture-decisions.md` and `docs/wiki/`, which are
@@ -26,26 +26,35 @@ From the repository root:
 pwsh -NoProfile -File scripts/framework-doctor.ps1
 ```
 
-It lists which controls are live on your machine. The hooks need Windows, PowerShell 7 (or Windows
-PowerShell 5.1), and Claude Code 2.1.141 or newer, or GitHub Copilot. The workflows and rules work
+It lists which controls are live on your machine. The hooks need Windows, PowerShell 7
+(`winget install --id Microsoft.PowerShell`; Windows PowerShell 5.1 is not supported), and Claude Code
+2.1.332 or newer, or GitHub Copilot at a version listed under
+[Supported hosts](enforcement-surfaces.md#supported-hosts). The workflows and rules work
 without them; [enforcement-surfaces.md](enforcement-surfaces.md) says exactly what each client
 enforces.
 
+Its last line, `Report line: ...`, holds only versions (the framework, PowerShell, and VS Code when
+you run it in its terminal): no path, repository or user name. By default the doctor starts no other
+program, so the Claude Code and Copilot CLI versions print `not read`; add `-HostVersions` to the
+command above to read them (it runs `claude --version` and `copilot --version`).
+
 ## 2. Populate `AGENTS.md` from your code (once per repository)
 
-Start Claude Code, or an interactive Copilot CLI session, at the repository root and type:
+Start Claude Code, an interactive Copilot CLI session, or Copilot's Agent chat in VS Code with the repository open, and type (in VS Code the framework's commands are in the chat's `/` list, below the built-in ones; with the .NET edition `/bootstrap` was started there on VS Code 1.148 and `/adopt` is listed but has not been run there; neither has been tried there with this edition):
 
 - `/bootstrap` if the repository had no AI tooling before, or
 - `/adopt` if it had some (a `CLAUDE.md`, `.cursorrules`, Copilot instructions). The installer moved
   any file it would have overwritten to `docs/pre-adoption/`; `/adopt` merges that material in and
-  then runs `/bootstrap`. Nothing is deleted.
+  then runs `/bootstrap`. Nothing is deleted. A file of yours that Git tracks at a path the framework
+  owns outside its agent folders (`docs/reference.md`, `scripts/metrics.ps1`) stops the install
+  instead, since every update replaces that path: rename it, or re-run with `-AllowMoveAside`.
 
 Until one of them has run, every new session reminds you which one. Only you can start it: the agent
 will tell you to type it rather than run it.
 
 `/bootstrap` reads the code, asks you a few questions where the code is ambiguous, and writes
 `AGENTS.md`, `TECH_DEBT.md` and parts of `FRAMEWORK-CONTEXT.md`. For an operation your code repeats
-it may draft a project skill for your team to approve.
+it may write a project skill, and its report says what the skill is and how to remove it.
 
 ## 3. Review what it wrote
 
@@ -77,8 +86,8 @@ What happens next:
 
 Where hooks run, writing a `.java` file or a Maven or Gradle build file triggers an offline compile of
 main and test sources (`mvn test-compile` or `gradle testClasses`), and the agent sees any errors.
-A write that adds a warning suppression or a hardcoded secret is blocked; fix the cause rather than
-work around it.
+A write that adds a warning suppression or a credential in a format the guard matches
+(`docs/enforcement-surfaces.md` lists them) is blocked; fix the cause rather than work around it.
 
 You can also name a workflow directly:
 
@@ -91,6 +100,7 @@ You can also name a workflow directly:
 | `/test [target]` | Add tests that follow your existing test patterns |
 | `/debt [area]` | Find and fix recorded tech debt |
 | `/review` | Review your changes as a tech lead: APPROVE or REQUEST CHANGES |
+| `/address-comments [pull request]` | Address review comments: check each claim against the code before fixing or declining it |
 | `/security-gate` | Security review of a change |
 | `/docs-sync` | Check `AGENTS.md` and the other docs for drift from the code |
 
@@ -113,6 +123,10 @@ runs `/security-gate`. To review a colleague's pull request, follow
 
 ## When something looks wrong
 
+- **Reporting a problem with the framework.** Paste the doctor's last line (`Report line: ...`) with
+  your report, from a run with `-HostVersions` so it carries the agent versions. Add which agent and
+  mode you used (Claude Code, Copilot CLI or Copilot in VS Code; chat, agent or plan mode), which the
+  doctor cannot read.
 - **The agent ignores your conventions.** Check that `AGENTS.md` is populated (the session reminder
   says so if it is not), then run the doctor from step 1.
 - **A write was blocked.** Read the reason in the agent's output and fix the cause; a shell command

@@ -41,7 +41,7 @@ On any other session model pass none, so the worker runs on the session's own. `
 own: Copilot CLI refuses a Claude Code alias there and the worker never starts. This saves cost only: Phase 2a rechecks
 the evidence behind every high-stakes finding either way.
 
-When native delegation is available, send all applicable worker calls in one message and wait for all to return. In the sequential fallback, complete each selected finite pass before the next. Dispatch `shared A8` exactly once.
+When native delegation is available, send all applicable worker calls in one message and wait for all to return. Phase 2 needs every worker's findings, so where the dispatch tool offers `run_in_background`, pass `false` on every worker call: calls in one message still run together and return before Phase 2. In the sequential fallback, complete each selected finite pass before the next. Dispatch `shared A8` exactly once.
 
 Each subagent returns structured findings; you do **not** redo the analysis. Just collect the selected-profile results — they feed Phase 2. Findings follow `.claude/agents/bootstrap-pass.md`'s Output format, each naming its own evidence and kind for 3f; a host without that agent, and the sequential fallback, read that file and use the same format.
 
@@ -144,7 +144,7 @@ The pass reports are your only view of the code, and a worker can misread it. Be
 the evidence each of these findings cites: every Tier-1 architectural risk, every A7
 financial-domain finding, and every finding you will propose as a hazard in 3d-bis. Read the cited
 lines yourself; do not dispatch a worker. Keep a finding its evidence shows, and carry the exact
-`path:line` range you reread into its Phase 2b or 3d-bis question and, for a hazard, its Hazard cell.
+`path:line` range you reread into its Phase 2b or 3d-bis question and, for a hazard, its Hazard cell (except a committed credential, see 3d-bis).
 Drop a finding its evidence contradicts or does not show, and list it in Phase 4 with the reason.
 This recheck establishes what the code shows, not whether the risk matters in this system: it never
 sets or upgrades a hazard's status, which only the developer's answer does. Recheck no other findings.
@@ -182,13 +182,13 @@ Code establishes implemented surfaces, not product intent or actual user behavio
 - **Repository Structure**: actual selected-profile layout with dependency diagram.
 - **Conventions**: the rules this codebase actually follows (or should follow), with rationale. Use only the selected profile's relevant checklist: Java (Architecture, Naming, Dependency Injection, Data Access, API Design, Concurrency, Null Handling, Logging, Testing). Record observed reality; never name a technology an analysis pass did not evidence. End the Testing subsection with a one-line target test shape. **Delete the `BOOTSTRAP_PENDING` HTML comment and the "_Not yet populated_" placeholder line** when this section is filled in.
 - **Architecture Decisions**: index every significant decision found (intentional or accidental) as a one-line entry here; write the full Decision → Context → Consequences → Review notes to `docs/architecture-decisions.md` (create it if missing). Keeping detail out of AGENTS.md holds it within the token budget — it loads on nearly every turn.
-- **Common Tasks**: do NOT write recipes inline in AGENTS.md. The framework-shipped skills are an applicability-gated delivery-profile superset: keep them byte-stable even when their technology or recipe is absent. Do not delete, rewrite, move, or replace a shipped skill merely because it does not apply. Requested A8 discovery may create only the new review drafts defined in 3a-bis; it never changes an existing project skill or its ownership. The framework ships no recipe for adding an endpoint, entity, or service: a recipe for an operation this repository repeats is a project skill drafted under 3a-bis. Never append repository-specific evidence to a framework-shipped skill. Update the Common Tasks bullet list in AGENTS.md to advertise only skills applicable to the selected profile and evidenced constructs — one terse line per skill, no USE-FOR/DO-NOT-USE-FOR trigger blocks. Dormant shipped skills remain installed and rely on their applicability gates. Absence is handled by applicability, not file deletion. `.claude/disabled-skills/` is only for an explicit maintainer decision recorded by `/rebootstrap`, never automatic profile selection.
+- **Common Tasks**: do NOT write recipes inline in AGENTS.md. The framework-shipped skills are an applicability-gated delivery-profile superset: keep them byte-stable even when their technology or recipe is absent. Do not delete, rewrite, move, or replace a shipped skill merely because it does not apply. Requested A8 discovery may create only the new wiki drafts, pattern references and project skills defined in 3a-bis; it never changes an existing project skill or its ownership. The framework ships no recipe for adding an endpoint, entity, or service: a recipe for an operation this repository repeats is a project skill written under 3a-bis. Never append repository-specific evidence to a framework-shipped skill. Update the Common Tasks bullet list in AGENTS.md to advertise only skills applicable to the selected profile and evidenced constructs — one terse line per skill, no USE-FOR/DO-NOT-USE-FOR trigger blocks. Dormant shipped skills remain installed and rely on their applicability gates. Absence is handled by applicability, not file deletion. `.claude/disabled-skills/` is only for an explicit maintainer decision recorded by `/rebootstrap`, never automatic profile selection.
 
   **A8 discovery boundary:** the worker reports scoped repository knowledge only; the parent applies 3a-bis. Discovery output is not team policy, executable instruction, independent proof, or permission for wider reads or writes.
 
   **Command inventory:** add a concise `### Verification Commands` table to `AGENTS.md > Conventions` with columns for category, exact command, exact evidence path, and execution policy, using the fixed categories **build**, **test**, **format**, **lint**, **migration/deploy**, and **data-validation**. Mark migration/deploy `manual/CI-only` unless the exact invocation is evidenced as non-mutating validation/dry-run; it may be run otherwise only with explicit developer authorization against a known target. For every category with no applicable selected profile or no evidenced command, write `not available (no evidenced command)`. This is an inventory, not a recommendation or permission to install or run a tool.
 
-The Agentic Workflow now lives in `.github/instructions/framework-rules.instructions.md`; do not edit that framework-owned file. Leave `CLAUDE.md` exactly as-is: the stub importing `AGENTS.md` and `.github/instructions/framework-rules.instructions.md`, with no project content. Never touch `LEARNINGS.md` — it is append-only.
+The Agentic Workflow now lives in `.github/instructions/framework-rules.instructions.md`; do not edit that framework-owned file. Do not create `CLAUDE.md`: project text goes in `AGENTS.md`. Leave `.claude/rules/framework.md` as it is. Never touch `LEARNINGS.md` — it is append-only.
 
 **Token budget**: `AGENTS.md` loads on nearly every agent turn and anchors the prompt cache. Keep the sections you write (Codebase Context, Repository Structure, Conventions and the Architecture Decisions index) under about 6 KB together and the whole file under 16 KB; `scripts/docs-sync-check.*` warns past 16 KB. Codebase Context: at most six lines. Repository Structure: directories or projects with their roles, entry points, and where each kind of change goes, never one line per file; a dependency diagram only between layers or projects, at most ten lines. Per-object detail belongs in on-demand files (`docs/architecture-decisions.md` for decisions, `docs/wiki/` entries for scoped facts) or stays in the code. Conventions: one bullet per rule with its reason and one evidence path, without restating the framework rules; keep the Verification Commands table whole.
 
@@ -209,44 +209,47 @@ owner-routed change, but do not alter it.
   confidence (`observed`, `declared`, `inferred`, or `unresolved`), counterevidence/exceptions,
   dependencies/unresolved sources, a meaningful recheck, and body fields for `**Provenance:**`
   plus `**Draft status:** draft pending PR review; not team-approved policy`.
-- An operation becomes a new consumer-owned `.claude/skills/<slug>/SKILL.md` draft only when it
+- An operation becomes a new consumer-owned `.claude/skills/<slug>/SKILL.md`, a project skill and not a draft, only when it
   recurs: three or more distinct consumer-authored instances share its ordered steps and files,
   counted as whole constellations rather than file names, and at least one step is non-obvious and
   specific to this repository. Repetition a framework or generator dictates does not qualify, and
   generated, vendored, framework-owned, or retired framework files are not instances. When the
   non-obvious step fits one `AGENTS.md > Conventions` line, write that line instead of a skill. An
   operation Phase 2 flags as an anti-pattern or debt goes to `TECH_DEBT.md`, never into a skill;
-  instances that diverge without an evidenced reason leave that step unresolved in the draft.
-  Write at most three skill drafts per run and list any further qualifying operation in the
-  Phase 4 report. Write a draft only when both the skill and its focused-reference paths are
+  instances that diverge without an evidenced reason leave that step unresolved in the skill.
+  Write at most three project skills per run and list any further qualifying operation in the
+  Phase 4 report. Write a skill only when both the skill and its focused-reference paths are
   absent, and never under a slug root `framework-retirements.json` retires or a `LEARNINGS.md`
-  `## Disabled framework skill:` heading names; name it in this repository's vocabulary. Create
+  `## Disabled framework skill:` or `## Declined recipe:` heading names; name it in this repository's vocabulary. Create
   both files, never one without the other. The focused reference lists every instance path and
   names the cleanest as the exemplar. The skill
   body contains an explicit relative Markdown link to every focused reference; a sibling file's
   existence is not a link. Do not also create a wiki draft that duplicates the operation; wiki
   drafts hold independently scoped facts, constraints, gotchas, or failed approaches. Its
   frontmatter contains `name`, a trigger-rich `description`, and
-  `origin: discovered` so existing lifecycle handling can find it; the `description` begins
-  `DRAFT, pending PR review:`. Write the `description`
-  as a folded `>` block or a double-quoted string, never a plain line: the colon after `review`
-  makes a plain line invalid YAML, and Copilot CLI then refuses to load the skill. Keep it at
+  `origin: discovered` so existing lifecycle handling can find it; the `description` says
+  what the operation is and when to use it, and carries no draft label. Write the `description`
+  as a folded `>` block or a double-quoted string, never a plain line: a colon in a plain line
+  makes it invalid YAML, and Copilot CLI then refuses to load the skill. Keep it at
   most 1,024 characters, and make `name` lowercase letters, digits, and hyphens, at most 64,
-  equal to the folder name. Its loaded body identifies candidate
-  status, scope, underlying evidence, counterevidence, unresolved steps, body provenance, and
-  draft-pending-review state and records the semantic refresh trigger and actual result in the
+  equal to the folder name. Its loaded body identifies
+  scope, underlying evidence, counterevidence, unresolved steps and body provenance, and
+  records the semantic refresh trigger and actual result in the
   skill body or linked reference. The body states that the operation is derived from the current
-  first-party instances, that the draft is a lead and not authority, and that
+  first-party instances, that a step it marks unresolved is a question for the team and not a
+  rule, and that
   `AGENTS.md > Conventions` wins on any conflict. Its first step checks whether an existing file
-  already owns the requested responsibility. It ends with an `## After review` paragraph naming
-  the one Common Tasks line to add to `AGENTS.md` and the draft wording to delete once the team
-  approves it. It remains immediately discoverable but never self-corroborates, approves itself,
-  or authorizes broader reads/writes; do not advertise or activate it as an approved Common Task
-  before review.
+  already owns the requested responsibility. Neither the skill nor its reference files carry a
+  draft label or an `## After review` paragraph. In the same run, add its one terse line to
+  `AGENTS.md > Common Tasks`, inside the bullet list. The skill never
+  self-corroborates or authorizes broader reads/writes. The developer keeps or removes it from
+  the report. Asked to remove a project skill, delete its folder and its Common Tasks line and
+  append `## Declined recipe: <slug>` to `LEARNINGS.md` in the form `/rebootstrap` gives, so no
+  later run writes it again.
 - A consumer-owned `.claude/skills/<slug>/references/project-pattern.md` whose folder has no
   `SKILL.md` was left by a framework skill that no longer ships. Read it as a lead for that
-  operation, never as corroboration: a qualifying operation gets its draft under a new slug as
-  above, and that draft's focused reference may cite the leftover file. Never overwrite, move, or
+  operation, never as corroboration: a qualifying operation gets its skill under a new slug as
+  above, and that skill's focused reference may cite the leftover file. Never overwrite, move, or
   delete the leftover file; list it in the Phase 4 report.
 - Conventions, ADRs, hazards, security findings, and debt use their current triage owners and
   retain their existing confirmation requirements.
@@ -348,14 +351,21 @@ Do **not** edit any other section of FRAMEWORK-CONTEXT.md here — `Known Hazard
 
 From the Phase-2 **Tier-1 architectural risks** (and any domain-invariant / security findings — e.g. the A7 check-then-act / idempotency gaps), identify up to ~12 candidate hazard areas. **Before writing anything to FRAMEWORK-CONTEXT.md**, ask the developer to confirm each one at this one pause, **one question per hazard** — never several hazards in one question:
 
-For each candidate, ask a plain, answerable engineering question:
-> "I found a potential hazard in [Area / file]: [one plain sentence describing the specific risk — e.g. 'balance reads and the subsequent debit write don't appear to be in the same transaction, which could allow double-spend under concurrent requests']. Is this (a) a confirmed risk to track, (b) not actually a risk in this codebase, or (c) you're not sure?"
+For each candidate, ask a plain, answerable engineering question that **stands alone** for a developer who has seen none of your scan, often in a question box that shows nothing else: say that you are confirming the list of risky areas the agent checks before changing code; name the file and the `path:line` range Phase 2a reread; say what could go wrong, in one plain sentence; and say what you saw that suggests it. Name nothing by a table term ("row", "Status", "UNVERIFIED") or a label you coined; for a hazard already on the list, say so in words and restate it plainly rather than quoting its cells:
+> "I'm confirming the list of risky areas I check before changing code. In [path:line range], [what could go wrong, in one plain sentence — e.g. 'the balance read and the debit write don't appear to be in one transaction, so two concurrent transfers could both pass the balance check and overdraw the account'], because [what you saw]. Is this a real risk to track?"
 
-Each question names the `path:line` range Phase 2a reread for that hazard.
+Offer these answers by their words, never as a bare letter (the letters are this file's names for them), each with what it does: in the option's description where the tool has one, otherwise in the question.
+- (a) **Real risk, track it**: added to, or kept on, the list as confirmed.
+- (b) **Not a risk here**: added to, or kept on, the list as reviewed and dismissed.
+- (c) **Not sure**: a new one is added as unconfirmed; one already on the list stays as it is.
 
-With a question tool, ask as many hazards per call as it accepts, each its own question offering (a), (b), (c) and "skip the rest — mark them unverified", and make the next call straight away. Without one, number the questions in a single message and end it with a "skip all — mark as unverified" escape.
+If the tool has a short title field, fill it with plain words such as "Risk 3/12", never a code name.
 
-**Under headless `/adopt`** (the `--headless` directive propagated into this Phase-7 `/bootstrap`): do **not** pause for confirmation. Take the "skip all — mark as unverified" path automatically — write every candidate hazard `[UNVERIFIED]` and surface it on adopt's Phase-8 checklist. Never auto-confirm a hazard when no developer is present.
+Not this: a question titled with a code name that says "Existing row. src/…/Ledger.java check-then-act; the wrapper skips the lock. No tests." and offers a, b and c. The developer cannot tell what is being asked, what "the wrapper" is, or what each letter does.
+
+With a question tool, ask as many hazards per call as it accepts, each its own question offering those three answers and "Skip the rest: decide later", described as: new ones are added as unconfirmed and ones already on the list stay as they are; and make the next call straight away. Without one, number the questions in a single message, give the three answers with their meanings once, and end it with a "Skip all: decide later" escape that does what the skip option above does.
+
+**Under headless `/adopt`** (the `--headless` directive propagated into this Phase-7 `/bootstrap`): do **not** pause for confirmation. Take the "Skip all: decide later" path automatically — write every candidate hazard `[UNVERIFIED]` and surface it on adopt's Phase-8 checklist. Never auto-confirm a hazard when no developer is present.
 
 Map each answer to a row status:
 - **(a) confirmed** → `Status = [VERIFIED]`
@@ -364,6 +374,12 @@ Map each answer to a row status:
 
 Then write the `## Known Hazard Areas` table to FRAMEWORK-CONTEXT.md with the answered statuses. One row per hazard: `Area / file(s)` · `Hazard` (the specific risk, plus the `path:line` range Phase 2a reread for it) · `Status` · `Reviewed`. `Reviewed` is the day the row was added, or a person last confirmed or dismissed it, in ISO `YYYY-MM-DD`; nothing else changes it, and `Status`, not the date, says whether a person confirmed it. So a row this run adds gets today's date, `[UNVERIFIED]` included, and a row already in the table keeps its status and date unless the developer answers it (a) or (b).
 
+- For a credential committed to the repository (a key, token, password, connection string holding a secret, or private
+  key in tracked content), `Area / file(s)` names only the **containing directory** with a trailing `/` (`config/`, `src/main/resources/`), never the file or line,
+  and the Hazard cell names the kind of credential and the action (rotate it, remove it from history, load it from
+  configuration), never the value, file, line or any fragment of it. Give the exact location to the developer in chat
+  and in this question only; never write it to a file. A credential in a file at the repository root gets no row: give
+  it in chat and in the question only, and list it in the final report as not recorded in `Known Hazard Areas`.
 - Write the Status cell as **bare text**, never inside Markdown code delimiters/backticks. Its complete
   value must be one accepted token: `[VERIFIED]`, `[SUSPECTED]`, `[UNVERIFIED]`, or
   `[REVIEWED: not a hazard — YYYY-MM-DD]`.
@@ -424,9 +440,8 @@ of the files named), `universal` (an "all X do Y" statement: the glob covering X
 "no X exists" statement: the glob that matches nothing); `/rebootstrap` rechecks the last two after
 any change.
 
-Run `pwsh -NoProfile -File scripts/bootstrap-baseline.ps1 -Mode Record -ClaimsPath <claims file>`
-(Windows PowerShell 5.1 fallback: `powershell -NoProfile -ExecutionPolicy Bypass -File` with the
-same arguments), then delete the claims file. Exit 0 writes `.claude/bootstrap-baseline.tsv`; commit
+Run `pwsh -NoProfile -File scripts/bootstrap-baseline.ps1 -Mode Record -ClaimsPath <claims file>`,
+then delete the claims file. Exit 0 writes `.claude/bootstrap-baseline.tsv`; commit
 it with the other artifacts. Each `UNCLAIMED` line it prints is a statement no claim covers: add a
 claim for each one a pass finding supports and rerun, and report the rest with why. Each `EMPTY` line
 names a zero-byte file a claim's evidence matched, which evidences nothing and is not recorded: add a
@@ -440,24 +455,18 @@ change `AGENTS.md`, the hazard table or a file `framework-ownership.json` does n
 
 ## Deterministic completion gate
 
-Before Phase 4, run exactly one host-native framework check from the repository root:
+Before Phase 4, run the framework check from the repository root:
 
-PowerShell 7 (`pwsh`, primary):
+PowerShell 7 (`pwsh`; Windows PowerShell 5.1 is not supported):
 
 ```powershell
 pwsh -NoProfile -File scripts/docs-sync-check.ps1
 ```
 
-Windows PowerShell 5.1 fallback (Windows without `pwsh`):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/docs-sync-check.ps1
-```
-
 PASS requires exit code 0 and the final line `All AI Tech Lead framework checks passed.`. If it
 fails, repair only artifacts this workflow generated or owns, then rerun until it passes. If the
 remaining failure is outside this workflow's scope, report it with the failing check and **do not
-claim completion**. If neither checker can be executed or its result cannot be examined, report
+claim completion**. If the check cannot be executed (no `pwsh`, say) or its result cannot be examined, report
 `CANT-VERIFY` with the reason and **do not claim completion**. Include the command and PASS,
 failure, or CANT-VERIFY result in Phase 4.
 
@@ -474,24 +483,25 @@ Then output:
 - Files generated/modified
 - **Phase 2a recheck**: each finding dropped because its cited evidence did not show it, with the reason, or "none dropped".
 - **Rebootstrap baseline (3f)**: the `RECORDED` line verbatim, why each `UNCLAIMED` statement has no claim, and each `EMPTY` path with its `TECH_DEBT.md` item, or why no baseline was recorded.
-- **Repository knowledge discovery (A8)**: list each new review draft with body provenance, scope, confidence, counterevidence, unresolved dependencies, draft-pending-review state, and semantic refresh trigger/result; also list skipped duplicates/owner-routed items, actual reads, inventory-only/excluded/inaccessible areas, and the next bounded continuation. For each new project skill add one plain-language line: the operation, its instance count, its exemplar path, and the Common Tasks line its `## After review` paragraph names. Also list each qualifying operation left over after the three-draft limit and each leftover `references/project-pattern.md`. State that drafts await PR review and changed no owner-authored knowledge.
+- **Repository knowledge discovery (A8)**: list each new review draft with body provenance, scope, confidence, counterevidence, unresolved dependencies, draft-pending-review state, and semantic refresh trigger/result; also list skipped duplicates/owner-routed items, actual reads, inventory-only/excluded/inaccessible areas, and the next bounded continuation. For each project skill written in this run add one plain-language line: the operation, its instance count, its exemplar path, any step left unresolved, and the Common Tasks line added for it. Also list each qualifying operation left over after the three-skill limit and each leftover `references/project-pattern.md`. State that wiki drafts await PR review and that nothing changed owner-authored knowledge.
 - **FRAMEWORK-CONTEXT.md sections drafted from code (3d-ter)**: one line per section — what was found (e.g. "Cross-Service Communication: two named `RestClient` beans with Resilience4j retry, RabbitMQ via Spring AMQP") or the verified negative. Remind the user: these describe what the code shows; anything about *other* repos and services still needs a maintainer to fill in (the drafted comment in each section says exactly that).
 
 **Important**: the Conventions section was generated from code analysis and your Phase 2b answers. Verify it before relying on it — sections marked `<!-- INFERRED -->` flag specific areas where the code gave conflicting signals that couldn't be resolved automatically. All other sections reflect observed code patterns; review them for accuracy, not for AI-architecture decisions.
 
 ### Needs a human decision
 
-Unless this `/bootstrap` is being invoked from within `/adopt`, emit a prioritized checklist capped at about 10 entries. Under `/adopt`, suppress this checklist because adopt Phase 8 is the sole emitter and aggregates these sources. Re-scan the written artifacts, omit any source category with no entries, and use this priority order:
+Unless this `/bootstrap` is being invoked from within `/adopt`, emit a prioritized checklist capped at about 10 entries. Under `/adopt`, suppress this checklist because adopt Phase 8 is the sole emitter and aggregates these sources. Each entry stands alone for a reader of the pull request who has seen none of this run, as 3d-bis's questions do: what it concerns and where that is recorded, what you saw, and what each answer changes. Re-scan the written artifacts, omit any source category with no entries, and use this priority order:
 
-1. For each `<!-- INFERRED -->` convention: "The code gave mixed signals on [area]; I wrote **[rule]**. Is that the team's intent? (AGENTS.md > Conventions > [subsection])"
-2. For each `(c) unsure` or tooling-only hazard from 3d-bis: "Is [specific risk] real in this codebase? If you're not sure, leave it as it is. (FRAMEWORK-CONTEXT.md > Known Hazard Areas)"
-3. For each skill whose frontmatter says `origin: discovered`, fold in the existing plain-language skill line from the report as a yes/no question with its skill file pointer; a yes means applying its `## After review` paragraph.
+1. For each hazard row 3d-bis wrote that records a credential committed to the repository (a password, key, token, or a connection string holding one), unless its Status is `[REVIEWED: not a hazard — …]`: "`FRAMEWORK-CONTEXT.md > Known Hazard Areas` records a credential committed to this repository. Has it been revoked or rotated, and has whoever handles security incidents for your team been told? It stays readable in Git history until it is rotated, and this run recorded no security follow-up: a credential incident is handled by people, never written to `SECURITY_FINDINGS.md` automatically." One question covers every such row; it repeats no path, line or part of the value. Such a row is never listed in entry 3: its file and line are recorded nowhere and must not reach the pull request.
+2. For each `<!-- INFERRED -->` convention: "The code gave mixed signals on [area]; I wrote **[rule]**. Is that the team's intent? (AGENTS.md > Conventions > [subsection])"
+3. For each hazard row whose Status is `[UNVERIFIED]` (answered **Not sure** or skipped in 3d-bis): one entry listing every one of them, never cut by the cap. First, once: "Nobody has confirmed these risky areas, which the agent checks before changing code. For each one, in FRAMEWORK-CONTEXT.md > Known Hazard Areas: real risk, set its Status to [VERIFIED]; not a risk here, set it to [REVIEWED: not a hazard — YYYY-MM-DD]; either way set Reviewed to today. Not sure: leave it; the agent keeps treating it as an open question." Then, after rereading the `path:line` range each entry names, one line per hazard: "[path:line range]: [what could go wrong, in one plain sentence], because [what that code shows]."
+4. For each project skill written in this run, give its plain-language line from the report with its skill file pointer, then: "Keep it: nothing to do. Not wanted: ask the agent to remove the `<slug>` skill. That deletes `.claude/skills/<slug>/` and its `AGENTS.md > Common Tasks` line and adds `## Declined recipe: <slug>` to `LEARNINGS.md`, so no later run writes it again; a removal by hand needs all three."
 
 Emit the result in a fenced code block whose first line is exactly:
 
 ```text
 Paste this into your PR (or commit message)
-[prioritized yes/no questions]
+[the prioritized entries]
 ```
 
 If every category is empty, replace the questions with the single line: `No open judgment calls — the run resolved everything against your code.`

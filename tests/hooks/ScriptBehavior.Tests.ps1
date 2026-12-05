@@ -179,6 +179,29 @@ It 'template-checks names each instruction-layout defect and accepts CRLF' {
     }
 }
 
+$bridgeText = "@../../AGENTS.md`n@../../.github/instructions/framework-rules.instructions.md`n"
+It 'template-checks passes with the bridge and no CLAUDE.md, also as CRLF' {
+    foreach ($crlf in @($false, $true)) {
+        $root = TemplateFixture
+        try {
+            Remove-Item -LiteralPath (Join-Path $root CLAUDE.md) -Force
+            Put (Join-Path $root '.claude/rules/framework.md') $(if ($crlf) { $bridgeText -replace "`n", "`r`n" } else { $bridgeText })
+            $result = RunArg (Join-Path $root scripts/template-checks.ps1)
+            Assert ($result.Exit -eq 0) "crlf=$crlf bridge without CLAUDE.md should pass: $($result.Out)"
+        } finally { Remove-Item -Recurse -Force $root }
+    }
+}
+It 'template-checks still fails with neither a CLAUDE.md nor a complete bridge' {
+    $root = TemplateFixture
+    try {
+        Remove-Item -LiteralPath (Join-Path $root CLAUDE.md) -Force
+        Put (Join-Path $root '.claude/rules/framework.md') "@../../AGENTS.md`n"
+        $result = RunArg (Join-Path $root scripts/template-checks.ps1)
+        Assert ($result.Exit -eq 3) "exit=$($result.Exit): $($result.Out)"
+        Assert ($result.Out.Contains('CLAUDE.md is missing')) "finding absent: $($result.Out)"
+    } finally { Remove-Item -Recurse -Force $root }
+}
+
 It 'template-checks in a consumer repository checks only the scripts the ownership manifest lists' {
     $root = TemplateFixture
     try {
@@ -508,6 +531,31 @@ class TodoServiceTest { private TodoService todoService; }
             }
         } finally { Remove-Item -Recurse -Force -LiteralPath $root }
     }
+}
+
+# A CLAUDE.md that stays beside the bridge is a NOTE, never a failure: the team still has lines in it to move.
+It 'template-checks notes a CLAUDE.md or .claude/CLAUDE.md that stays beside the bridge and does not fail on it' {
+    foreach ($relative in @('CLAUDE.md', '.claude/CLAUDE.md')) {
+        $root = TemplateFixture
+        try {
+            Remove-Item -LiteralPath (Join-Path $root CLAUDE.md) -Force
+            Put (Join-Path $root '.claude/rules/framework.md') $bridgeText
+            Put (Join-Path $root $relative) "# Team notes`n"
+            $result = RunArg (Join-Path $root scripts/template-checks.ps1)
+            Assert ($result.Exit -eq 0) "$relative beside the bridge must not fail the check: exit=$($result.Exit): $($result.Out)"
+            Assert ($result.Out -match ('NOTE: ' + [regex]::Escape($relative) + ' is still present')) "$relative note absent: $($result.Out)"
+        } finally { Remove-Item -Recurse -Force $root }
+    }
+}
+It 'template-checks prints no leftover note when no CLAUDE.md stays beside the bridge' {
+    $root = TemplateFixture
+    try {
+        Remove-Item -LiteralPath (Join-Path $root CLAUDE.md) -Force
+        Put (Join-Path $root '.claude/rules/framework.md') $bridgeText
+        $result = RunArg (Join-Path $root scripts/template-checks.ps1)
+        Assert ($result.Exit -eq 0) "exit=$($result.Exit): $($result.Out)"
+        Assert ($result.Out -notmatch 'is still present') "unexpected note: $($result.Out)"
+    } finally { Remove-Item -Recurse -Force $root }
 }
 
 exit (Write-TestSummary 'ScriptBehavior.Tests')

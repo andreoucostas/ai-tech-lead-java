@@ -1,7 +1,7 @@
 # AI Tech Lead (Java)
 
 This distribution sets up Claude Code and GitHub Copilot to work in a Spring Boot application built
-with Maven or Gradle, the way your team does. This edition was derived from AI Tech Lead v0.98.4. This
+with Maven or Gradle, the way your team does. This edition was derived from AI Tech Lead v1.0.1. This
 page describes the distribution; it stays in the framework checkout, and the installer copies the
 framework into your repository, not this README.
 
@@ -13,8 +13,10 @@ To hand it to an agent, start the agent in your repository and ask for the commi
 Most agents commit only when you ask. [For AI agents](#for-ai-agents) below says the same in agent
 terms.
 
-**You need:** Windows; Git; PowerShell 7 (`pwsh`), or Windows PowerShell 5.1 as a fallback; and
-Claude Code 2.1.141 or newer, or GitHub Copilot (VS Code or Copilot CLI). Your repository's working
+**You need:** Windows; Git; PowerShell 7 (`pwsh`; `winget install --id Microsoft.PowerShell`) on every
+developer machine and CI agent that runs the framework's hooks or checks; and Claude Code 2.1.332 or
+newer, or GitHub Copilot (VS Code or Copilot CLI) at a version listed under
+[Supported hosts](docs/enforcement-surfaces.md#supported-hosts). Your repository's working
 tree must be clean: commit or stash first, or the installer stops.
 
 1. **Get the framework at its newest release**, outside your repository and at a short path:
@@ -39,31 +41,37 @@ tree must be clean: commit or stash first, or the installer stops.
    pwsh -NoProfile -File scripts/install.ps1 -Target 'C:\path\to\your-repo'
    ```
 
-   Without PowerShell 7: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Target 'C:\path\to\your-repo'`.
+   Windows PowerShell 5.1 is not supported: under `powershell.exe` the installer stops with one line.
    Add `-WhatIf` first to preview without changing anything. If the repository already has the
    framework (`.claude/framework-version.json`), this is an update: follow
    [docs/upgrade-checklist.md](docs/upgrade-checklist.md). An install too old for an update to clean
    up is refused with a message naming `-Reinstall`, which replaces the old framework files from a
-   clean Git tree; the checklist says when to use it.
+   clean Git tree and moves an old or edited `CLAUDE.md` and `AGENTS.md` to `docs/pre-adoption/` for
+   `/adopt` to merge into this release's; the checklist says when to use it.
 
 3. **Review and commit the installed files** in your repository. They are shared team configuration,
    not build output: every developer who clones needs them. The commit is part of installing: an
    uncommitted install reaches no teammate and is easily lost.
 
-4. **Populate it from your codebase.** A developer starts a Claude Code session, or an interactive
-   Copilot CLI session, in the repository and types one command:
+4. **Populate it from your codebase.** A developer starts a Claude Code session, an interactive
+   Copilot CLI session, or Copilot's Agent chat in VS Code, in the repository and types one command
+   (in VS Code the framework's commands are in the chat's `/` list, below the built-in ones):
    - `/bootstrap` if the repository had no AI tooling before;
    - `/adopt` if it already had some (a `CLAUDE.md`, `.cursorrules`, Copilot instructions and so on).
      The installer says which: it moves any file it would have overwritten to `docs/pre-adoption/`
      and writes `.claude/adoption-pending.json`. `/adopt` merges that earlier material in; nothing is
-     deleted.
+     deleted. If Git tracks a file of yours at a path the framework owns outside its agent folders
+     (a `docs/reference.md`, a metrics script, a `.github/PULL_REQUEST_TEMPLATE.md` and so on), it
+     stops before changing anything and names each one: every update replaces those paths. Rename
+     them and re-run, or pass `-AllowMoveAside` to have them moved to `docs/pre-adoption/`.
 
    The command analyses the code and writes `AGENTS.md` (your conventions and architecture) and
    `TECH_DEBT.md`.
 
 5. **Review `AGENTS.md`** and correct anything that is wrong. Every AI tool in the repository follows it.
 
-`CLAUDE.md` and `AGENTS.md` are protected consumer paths and are never overwritten;
+`AGENTS.md` is one of the protected consumer paths and is never overwritten (no `CLAUDE.md` ships;
+an update removes one that holds only the framework's import lines);
 `.github/instructions/framework-rules.instructions.md` is framework-owned and is replaced on each
 update.
 
@@ -83,10 +91,11 @@ update.
   script or `gradle/libs.versions.toml` triggers an offline compile of main and test sources (Maven
   `test-compile` or Gradle `testClasses`), and a write that adds a skipped test (`@Disabled`,
   `@Ignore`, `@Test(enabled = false)`), an analyzer suppression (`// NOSONAR`, `CHECKSTYLE:OFF`,
-  `@SuppressWarnings("all")`) or a hardcoded secret, including one in a Spring `application*`
-  properties or YAML file, is blocked.
+  `@SuppressWarnings("all")`) or a credential in a format `docs/enforcement-surfaces.md` lists,
+  including one in a Spring `application*` properties or YAML file, is blocked.
 - **Your own recipes.** For an operation your code repeats (adding an endpoint, an entity, a Spring
-  bean), `/bootstrap` drafts a project skill from your existing instances for your team to approve.
+  bean), `/bootstrap` writes a project skill from your existing instances and tells you how to keep
+  or remove it.
 - **Review and security passes.** `/review` runs specialist reviewers in parallel (conventions, SOLID
   judged against your project evidence rather than a framework-imposed shape, bloat, test quality,
   tech debt) and gives a verdict; `/security-gate` is an OWASP-style pass, which the agent is also
@@ -94,7 +103,8 @@ update.
 - **Debt paid down as you go**, recorded in `TECH_DEBT.md`, with a counterweight against needless
   abstraction.
 
-Hooks need native Windows with PowerShell, and Claude Code 2.1.141 or newer or GitHub Copilot. What
+Hooks need native Windows with PowerShell, and Claude Code 2.1.332 or newer or GitHub Copilot at a
+version listed under [Supported hosts](docs/enforcement-surfaces.md#supported-hosts). What
 each client enforces is listed in [docs/enforcement-surfaces.md](docs/enforcement-surfaces.md); the
 Copilot cloud coding agent runs none of the hooks.
 
@@ -147,5 +157,5 @@ and `scripts/docs-sync-check.ps1` fails CI; that is expected.
 
 **Working in a repository that has this installed:** your source of truth is `AGENTS.md`, with the
 framework rules in `.github/instructions/framework-rules.instructions.md`; Claude Code loads both
-through `CLAUDE.md`. Follow the Agentic Workflow there: classify the intent, post a plan and wait for
+through `.claude/rules/framework.md`. Follow the Agentic Workflow there: classify the intent, post a plan and wait for
 the go-ahead, execute in verified subtasks, and self-review with a verification line.

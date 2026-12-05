@@ -8,8 +8,13 @@
 #
 # Unicode rendered text is intentional. The mandatory UTF-8
 # BOM keeps Windows PowerShell 5.1 decoding these strings correctly.
+#
+# -Prompt is session-start.ps1's call for a Copilot session's first prompt: the text is routed as a
+# Copilot event's prompt and only the rails are printed, with no JSON shape and no Boy Scout queue read.
+param([string]$Prompt)
 
 $ErrorActionPreference = 'SilentlyContinue'
+$fromSessionStart = $PSBoundParameters.ContainsKey('Prompt')
 
 # Emit UTF-8 when captured: consuming harnesses read raw bytes, and the default
 # [Console]::OutputEncoding (the OEM code page on Windows) would mangle ⚠/—/🔴 into '?'.
@@ -108,7 +113,7 @@ If this prompt does NOT actually touch a sensitive surface, say so and skip this
 
 $railsPlanGate = @'
 ## Plan gate (ask -> plan -> confirm)
-Before writing code: if the request leaves a material gap, ASK FIRST — at most five tech-lead questions (who consumes this and what breaks for them; what fails and how you'd know in production; rollback; data that moves or changes shape; blast radius against the hazard list), each with the assumption you'd otherwise make — and post the plan only after the answers. Otherwise post the plan now (files to change, order of operations, how you'll verify), each assumption with the file, command or query that verified it or marked unverified. Do not guess past a material ambiguity to seem helpful. Then WAIT for the developer's explicit go-ahead before editing code. Skip the wait only for a trivial, unambiguous change (typo, one-liner), and say that you're skipping it and why.
+Before writing code: if the request leaves a material gap, ASK FIRST — at most five tech-lead questions (who consumes this and what breaks for them; what fails and how you'd know in production; rollback; data that moves or changes shape; blast radius against the hazard list), each with the assumption you'd otherwise make — and post the plan only after the answers. Otherwise post the plan now (files to change, order of operations, how you'll verify), each assumption with the file, command or query that verified it or marked unverified. Do not guess past a material ambiguity to seem helpful. On Copilot, ask for the go-ahead in your reply's text under the plan, not through the question tool. Then WAIT for the developer's explicit go-ahead before editing code. Skip the wait only for a trivial, unambiguous change (typo, one-liner): say that you're skipping it and why, and name the one line you will change; if you cannot name one line, it is not trivial.
 '@
 
 $railsExecutionSafety = @'
@@ -118,7 +123,7 @@ Derive all six command categories, but run only safely executable verification. 
 
 # The agents send the event as UTF-8. [Console]::In would decode it with the console's input code page (437, 850 or
 # 1252 on a default Windows console), so the stream is read as UTF-8; [Console]::InputEncoding is left alone, as it is the user's console's.
-$inputJson = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))).ReadToEnd()
+$inputJson = if ($fromSessionStart) { @{ prompt = $Prompt } | ConvertTo-Json -Compress } else { (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))).ReadToEnd() }
 if ([string]::IsNullOrEmpty($inputJson)) { exit 0 }
 $isClaude = $inputJson -match '"hook_event_name"'
 
@@ -147,11 +152,24 @@ if ($prompt.StartsWith('/') -and $isClaude) { exit 0 }
 $routeEligible = -not [string]::IsNullOrEmpty($prompt) -and -not $prompt.StartsWith('/')
 $lc = if ($routeEligible) { $prompt.ToLowerInvariant() } else { '' }
 
+# An imperative counts only as the first word or after a greeting ("hey Claude,") and polite openers ("please", "kindly",
+# "can/could/would/will you/we", "help me", "is it possible to"); "build" in "what does the build do?" is a noun, and
+# "can I" / "should we" stay questions. Each word parses one way only, so a long run of openers cannot backtrack exponentially.
+$politeOpener = 'hi|hey|hello|please|kindly|just|also|(?:can|could|would|will)\s+(?:you|we)|help(?:\s+(?:me|us))?(?:\s+to)?|(?:is|would)\s+it\s+(?:be\s+)?possible\s+to'
+$hasImperative = $lc -match "^\W*(?:(?:hi|hey|hello)\b[^,.!?\n]{0,40}[,.!]\W*)?(?:(?:$politeOpener)\W+)*(add|fix|implement|create|build|make|change|update|modify|remove|delete|refactor|rename|extract|write|test|review|clean\s?up|migrate|wire|integrate|introduce)\b"
+# Design: a request that opens by asking for a design, or one that asks a design question without opening on a build or
+# fix verb. "Implement the design the team agreed", "Fix the approach to caching" and "Add an endpoint. How would you ...?"
+# keep their own workflow, whose plan carries the question; "design the" inside "redesign the" no longer decides anything.
+$requestOpen = "^\W*(?:(?:hi|hey|hello)\b[^,.!?\n]{0,40}[,.!]\W*)?(?:(?:$politeOpener)\W+)*"
+$designOpen = $lc -match ($requestOpen + '(spike|design|redesign|architect|propose|compare|evaluate|sketch)\b')
+$designDoc = $lc -match ($requestOpen + '(?:write|create|draft|prepare|produce)\s+(?:up\s+)?(?:(?:a|an|the|some)\s+)?(?:\w+\s+){0,2}(design\s+(?:doc|docs|document|proposal|note|spec|options|for)|proposal|adr|trade.?offs?)\b')
+$designAsk = $lc -match "(how should (i|we)|what'?s the best way|how would you|trade.?offs?|\bapproach (for|to)\b|should (i|we) (use|adopt|choose|pick)\b|pros and cons|\b(to|and|then|us|we|you|i|let'?s|please) design (a|an|the)\b)"
+
 # Priority order: review > debt > design > test > fix > refactor > feature
 $intent = ''
 if     ($lc -match '(review this|review the|review my (changes|pr|code)|quality gate)')                                                   { $intent = 'review' }
 elseif ($lc -match '(tech debt|technical debt|cleanup debt|debt (in|register))')                                                          { $intent = 'debt' }
-elseif ($lc -match "(how should i|what'?s the best way|design (a|the)|approach (for|to)|how would you|trade.?offs?)")                     { $intent = 'design' }
+elseif ($designOpen -or $designDoc -or ($designAsk -and -not $hasImperative))                                                              { $intent = 'design' }
 elseif ($lc -match '(write tests?|add tests?|test coverage|increase coverage|generate tests?)')                                            { $intent = 'test' }
 elseif ($lc -match '(\bfix\b|\bbug\b|\bbroken\b|\bcrash|\bfails?\b|\bfailing\b|\bthrows?\b|\bthrowing\b|\bregression\b|not working)')      { $intent = 'fix' }
 elseif ($lc -match '(\brefactor\b|cleanup|clean up|\bextract\b|\brename\b|simplify|reorganis[ez]|restructure|\btidy\b)')                  { $intent = 'refactor' }
@@ -162,12 +180,23 @@ elseif ($lc -match '(\badd\b|\bimplement\b|\bcreate\b|\bbuild\b|new (feature|end
 # ceremony. Clearing $intent suppresses the rails + plan-gate; the security overlay
 # below still fires if the question touches a sensitive surface.
 $isQuestion = ($lc -match "^\s*(why|what|what'?s|how come|when|where|which|who|is|are|does|do|can|could|would|should)\b") -or ($prompt.TrimEnd() -match '\?$')
-$hasImperative = $lc -match '\b(add|fix|implement|create|build|make|change|update|modify|remove|delete|refactor|rename|extract|write|test|review|clean\s?up|migrate|wire|integrate|introduce)\b'
 if ($isQuestion -and -not $hasImperative -and $intent -in @('fix','feature','refactor','test','debt')) { $intent = '' }
+
+# An approval of work already planned ("yes, go ahead and implement the plan") is not a new request.
+# It clears the intent only if, after the approval words, nothing but filler and plan references remains;
+# "ok, now add an endpoint" is a new request and keeps its routing.
+$approvalOpen = '^\W*(?:(?:yes|ok|okay|go ahead|proceed|looks good|approved|lgtm)\b\W*)+'
+$approvalRest = '\b(?:and|then|now|please|sure|thanks|go ahead|proceed|continue|carry on|do\s+(?:it|that|this)|(?:implement|apply|execute|build|start)\s+(?:it|that|this|the\s+plan|the\s+changes|as\s+planned))\b'
+if ($lc -match $approvalOpen -and (($lc -replace $approvalOpen, '') -replace $approvalRest, ' ') -notmatch '\w') { $intent = '' }
+
+# A change asked for in plain words ("Change X so that ...", "Address ORD-812 ...") matches no workflow above. It is
+# still a change to code, so it gets the plan gate (and no workflow rails) when the request opens with a change verb.
+$changeOpen = "^\W*(?:(?:hi|hey|hello)\b[^,.!?\n]{0,40}[,.!]\W*)?(?:(?:$politeOpener)\W+)*(make|change|update|modify|remove|delete|migrate|wire|integrate|introduce|address|convert|replace|move|switch|upgrade|port)\b"
+if ([string]::IsNullOrEmpty($intent) -and $routeEligible -and $lc -match $changeOpen) { $intent = 'change' }
 
 # Security overlay fires IN ADDITION to any workflow intent -- it is not an
 # exclusive intent, so a security-relevant feature still gets the feature rails.
-$sensitive = $lc -match '(payment|balance|ledger|transaction|transfer|\bdebit\b|\bcredit\b|refund|settle|idempotenc|reconcil|\bauth\b|authenticat|authori[sz]|login|password|secret|token|credential|session|cookie|\bcsrf\b|\bcors\b|permission|\brole\b|\bpii\b|personal data|encrypt|decrypt|deserializ|money|currency|api[ _-]?key|(?<![\w.])40[13]s?\b|forbid|access[ _-]?control|jwt|oauth|openid|\boidc|oidc\b|\bsso\b|saml|hmac|\bmfa|mfa\b|2fa\b|two[ _-]?factor)'
+$sensitive = $lc -match '(payment|(?<![a-z])balances?(?![a-z])|ledger|transaction|transfer|\bdebit\b|\bcredit\b|refund|settle|idempotenc|reconcil|\bauth\b|authenticat|authori[sz]|login|password|secret|(?<![a-z])tokens?(?![a-z])|credential|session|cookie|\bcsrf\b|\bcors\b|permission|\brole\b|\bpii\b|personal data|encrypt|decrypt|deserializ|money|(?<![a-z])currenc(?:y|ies)(?![a-z])|api[ _-]?key|(?<![\w.])40[13]s?\b|forbid|access[ _-]?control|jwt|oauth|openid|\boidc|oidc\b|\bsso\b|saml|hmac|\bmfa|mfa\b|2fa\b|two[ _-]?factor)'
 
 if ([string]::IsNullOrEmpty($intent) -and -not $sensitive -and $isClaude) { exit 0 }
 
@@ -180,7 +209,7 @@ if (-not [string]::IsNullOrEmpty($intent)) {
     $parts.Add($railsExecutionSafety)
     $parts.Add('')
 
-    if ($intent -in @('fix','feature','refactor','test')) {
+    if ($intent -in @('fix','feature','refactor','test','change')) {
         $parts.Add($railsPlanGate)
     }
 
@@ -208,6 +237,8 @@ $body = ($parts -join "`n")
 # dated CLI evidence is recorded in docs/enforcement-surfaces.md.
 if ($inputJson -match '"hook_event_name"') {
     Write-Output $body
+} elseif ($fromSessionStart) {
+    if (-not [string]::IsNullOrEmpty($body)) { Write-Output $body }
 } else {
     $candidateRoot = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..'))
     $repoRoot = (& git -C $candidateRoot rev-parse --show-toplevel 2>$null | Select-Object -First 1)

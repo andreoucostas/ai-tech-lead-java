@@ -3,13 +3,28 @@
 # (JSON). For each CLEAN case: both shapes must ALLOW. Cases are generated into both surface shapes
 # from one content string, so the same input drives both.
 #
+# The cases run in two files so their halves run in parallel: this one runs the table on the Claude
+# surface, the apply_patch cases and the cases after them; Guard2.Tests.ps1 sets $GuardTableSurface,
+# dot-sources this file for the table on the Copilot surface, then runs the time-limit and
+# registered-command cases.
+#
 # Every result is checked against the expected decision, independently of implementation.
 if (-not (Get-Command Invoke-Hook -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '_HookHarness.ps1') }
 . (Join-Path $PSScriptRoot 'fixtures\guard-cases.ps1')
+. (Join-Path $PSScriptRoot 'fixtures\guard-patch-cases.ps1')
 $hooks   = (Resolve-Path (Join-Path $PSScriptRoot '..\..\.claude\hooks')).Path
 $guardPs = Join-Path $hooks 'guard.ps1'
 
 Reset-Tests
+# A file that exists under a new scratch folder, for the tests that need the guard to find a file on disk (the folder
+# is returned through $Scratch for the caller to remove). Returns the file's absolute path.
+function New-ExistingFile([ref]$Scratch, [string]$RelativePath, [string]$Text) {
+    $Scratch.Value = Join-Path ([IO.Path]::GetTempPath()) ('guard-disk-' + [guid]::NewGuid().ToString('N'))
+    $path = Join-Path $Scratch.Value $RelativePath
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    [IO.File]::WriteAllText($path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    $path
+}
 $selectedCases = @($GuardCases)
 if ($env:GUARD_TEST_POLICY) {
     $selectedCases = @($GuardCases | Where-Object { $_.policy -eq $env:GUARD_TEST_POLICY })
@@ -25,22 +40,33 @@ if ($env:GUARD_TEST_POLICY) {
     }
 }
 if ($selectedCases.Count -eq 0) { [Console]::Error.WriteLine('Guard.Tests: case table is empty'); exit 111 }
+$tableSurface = if ($GuardTableSurface -eq 'Copilot') { 'Copilot' } else { 'Claude' }
 foreach ($case in $selectedCases) {
-    foreach ($surface in 'Claude','Copilot') {
-        $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $case.f $case.c } else { New-CopilotEvent $case.f $case.c }
+    foreach ($surface in @($tableSurface)) {
         $expected = if (-not $case.block) { 'ALLOW' } elseif ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }
         It "guard $expected ($surface): $($case.n)" {
-            $rps = Invoke-Hook $guardPs $evt
-            Assert-Decision $rps $expected $case.n
+            # A disk case is a whole-file write over a file that exists: the file is written under a scratch folder
+            # and the event carries its absolute path.
+            $scratch = $null
+            try {
+                $path = $case.f
+                if ($case.ContainsKey('disk')) { $path = New-ExistingFile ([ref]$scratch) $case.f $case.disk }
+                $evt = if ($case.ContainsKey('o')) {
+                    if ($surface -eq 'Claude') { New-ClaudeEditEvent $path $case.o $case.c } else { New-CopilotEditEvent $path $case.o $case.c }
+                } elseif ($surface -eq 'Claude') { New-ClaudeEvent $path $case.c } else { New-CopilotEvent $path $case.c }
+                $rps = Invoke-Hook $guardPs $evt
+                Assert-Decision $rps $expected $case.n
+            } finally { if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
         }
     }
 }
+# Guard2.Tests.ps1 runs its own cases after the table.
+if ($tableSurface -eq 'Copilot') { return }
 
 # apply_patch: each case's patch is sent in the stdin Copilot captured for an apply_patch call
 # (fixtures/guard-patch-cases.ps1). A block is exit 2 for the .claude/settings.json copy, whose
 # tool_name is Edit, and a JSON deny for every other shape. The reason must name each file the
 # patch writes a blocked line to, and no file it writes cleanly.
-. (Join-Path $PSScriptRoot 'fixtures\guard-patch-cases.ps1')
 $selectedPatchCases = @($GuardPatchCases)
 if ($env:GUARD_TEST_POLICY) { $selectedPatchCases = @($GuardPatchCases | Where-Object { $_.policy -eq $env:GUARD_TEST_POLICY }) }
 foreach ($case in $selectedPatchCases) {
@@ -86,6 +112,152 @@ It 'guard BLOCK (Claude NotebookEdit): a key-shaped cell source on replace and i
 It 'guard DENY (Copilot): a create whose text carries a patch is checked as that create' {
     $evt = New-CopilotEvent 'src\Foo.java' "*** Begin Patch`n*** Add File: notes.txt`n+x`n*** End Patch`nint x = compute(); // NOSONAR"
     Assert-Decision (Invoke-Hook $guardPs $evt) 'DENY' 'create carrying patch text'
+}
+
+# --- A suppression or skip is counted against the text the write replaces (the table's o and disk cases, and the patch cases) ---
+# The edit spellings the guard reads: Claude Code's Edit, Copilot CLI's edit with snake_case and with camelCase field names
+# (and with toolArgs sent as a JSON string), and the text editor's str_replace under a Claude-format envelope. Each passes
+# when it keeps the CHECKSTYLE:OFF its old text holds and is blocked when it adds a second. An insert (new_str, no old text) replaces
+# nothing, so it is read as it always was.
+It 'guard: an edit that keeps a CHECKSTYLE:OFF passes in every field spelling, and one that adds a second, or an insert, is blocked' {
+    $file = 'C:\work\repo\src\Foo.java'
+    $old = "// CHECKSTYLE:OFF: MagicNumber`nint a = old();"
+    $kept = "$old`nint b = old();"
+    $added = "// CHECKSTYLE:OFF: MagicNumber`n// CHECKSTYLE:OFF: LineLength`nint a = old();"
+    $shapes = @(
+        @{ n = 'Claude Edit';                       deny = 'BLOCK'; e = { param($o, $n) @{ tool_name = 'Edit'; tool_input = @{ file_path = $file; old_string = $o; new_string = $n } } } }
+        @{ n = 'Copilot edit (old_str/new_str)';    deny = 'DENY';  e = { param($o, $n) @{ toolName = 'edit'; toolArgs = @{ path = $file; old_str = $o; new_str = $n } } } }
+        @{ n = 'Copilot edit (camelCase)';          deny = 'DENY';  e = { param($o, $n) @{ toolName = 'edit'; toolArgs = @{ filePath = $file; oldString = $o; newString = $n } } } }
+        @{ n = 'Copilot edit (toolArgs as a string)'; deny = 'DENY'; e = { param($o, $n) @{ toolName = 'edit'; toolArgs = (@{ path = $file; old_str = $o; new_str = $n } | ConvertTo-Json -Compress) } } }
+        @{ n = 'str_replace under a Claude envelope'; deny = 'BLOCK'; e = { param($o, $n) @{ tool_name = 'Edit'; tool_input = @{ path = $file; old_str = $o; new_str = $n } } } }
+    )
+    foreach ($shape in $shapes) {
+        $keptEvent = (& $shape.e $old $kept) | ConvertTo-Json -Compress -Depth 6
+        $addedEvent = (& $shape.e $old $added) | ConvertTo-Json -Compress -Depth 6
+        Assert-Decision (Invoke-Hook $guardPs $keptEvent) 'ALLOW' "$($shape.n) keeping the CHECKSTYLE:OFF"
+        Assert-Decision (Invoke-Hook $guardPs $addedEvent) $shape.deny "$($shape.n) adding a second CHECKSTYLE:OFF"
+    }
+    $insert = @{ toolName = 'insert'; toolArgs = @{ path = $file; insert_line = 3; new_str = '// CHECKSTYLE:OFF: MagicNumber' } } | ConvertTo-Json -Compress -Depth 6
+    Assert-Decision (Invoke-Hook $guardPs $insert) 'DENY' 'an insert of a CHECKSTYLE:OFF, which replaces no text'
+}
+
+# A whole-file write is compared with the file on disk, but only when that file can be read as one. Every other leg is read
+# as it always was (blocked): no old text is no match, so the write is judged by what it contains alone.
+It 'guard BLOCK (Claude) and DENY (Copilot): a whole-file write with no readable file under it to compare with is blocked for its CHECKSTYLE:OFF' {
+    $existing = "// CHECKSTYLE:OFF: MagicNumber`nint a = 1;`n"
+    $content = "// CHECKSTYLE:OFF: MagicNumber`nint a = 2;`n"
+    $scratch = $null
+    $stream = $null
+    try {
+        $path = New-ExistingFile ([ref]$scratch) 'src\Foo.java' $existing
+        # The control: the file is there and readable, so the same write to its absolute path passes. The legs below differ from it only in what stands at the path.
+        foreach ($surface in 'Claude', 'Copilot') {
+            $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $path $content } else { New-CopilotEvent $path $content }
+            Assert-Decision (Invoke-Hook $guardPs $evt) 'ALLOW' "the control, an existing file under $surface"
+        }
+        $directory = Join-Path $scratch 'dir\Foo.java'
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        $oversize = Join-Path $scratch 'big\Foo.java'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $oversize) | Out-Null
+        [IO.File]::WriteAllText($oversize, $existing + ('/' * (5 * 1MB)), (New-Object System.Text.UTF8Encoding($false)))   # past the 4 MB the guard reads
+        $locked = Join-Path $scratch 'locked\Foo.java'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $locked) | Out-Null
+        [IO.File]::WriteAllText($locked, $existing, (New-Object System.Text.UTF8Encoding($false)))
+        $stream = New-Object IO.FileStream($locked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        $legs = @(
+            @{ n = 'a directory at the path';           p = $directory }
+            @{ n = 'a file past the size the guard reads'; p = $oversize }
+            @{ n = 'a file another process holds locked'; p = $locked }
+            @{ n = 'no file at the path';               p = (Join-Path $scratch 'absent\Foo.java') }
+        )
+        foreach ($leg in $legs) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $leg.p $content } else { New-CopilotEvent $leg.p $content }
+                Assert-Decision (Invoke-Hook $guardPs $evt) $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "$($leg.n) ($surface)"
+            }
+        }
+        # A relative path is the tool's to resolve against its own directory, which the hook cannot know, so it is never read even when
+        # a file stands at that path under the hook's directory. The first assertion proves the child starts in the scratch folder.
+        Push-Location $scratch
+        try {
+            $startedIn = (Invoke-RawProcess -FileName (Get-PsExe) -Arguments @('-NoProfile', '-Command', '(Get-Location).Path')).Out
+            Assert ((Split-Path -Leaf $startedIn) -eq (Split-Path -Leaf $scratch)) "the hook would not start in the scratch folder ($startedIn), so the relative-path legs prove nothing"
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent 'src\Foo.java' $content } else { New-CopilotEvent 'src\Foo.java' $content }
+                Assert-Decision (Invoke-Hook $guardPs $evt) $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "a relative path to an existing file ($surface)"
+            }
+        } finally { Pop-Location }
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# An apply_patch Add File over a file that exists is a whole-file write, compared with that file as a Write is.
+It 'guard: an apply_patch Add File over an existing file keeps the CHECKSTYLE:OFF it holds, and over a file or path without one is blocked' {
+    $scratch = $null
+    try {
+        $path = New-ExistingFile ([ref]$scratch) 'src\Foo.java' "// CHECKSTYLE:OFF: MagicNumber`nint a = 1;`n"
+        $keeps = "*** Begin Patch`n*** Add File: $path`n+// CHECKSTYLE:OFF: MagicNumber`n+int a = 2;`n*** End Patch`n"
+        $adds = "*** Begin Patch`n*** Add File: $path`n+// CHECKSTYLE:OFF: MagicNumber`n+// CHECKSTYLE:OFF: LineLength`n+int a = 2;`n*** End Patch`n"
+        $absent = "*** Begin Patch`n*** Add File: $(Join-Path $scratch 'src\New.java')`n+// CHECKSTYLE:OFF: MagicNumber`n*** End Patch`n"
+        foreach ($shape in 'hooks.json', '.claude/settings.json') {
+            $deny = if ($shape -eq '.claude/settings.json') { 'BLOCK' } else { 'DENY' }
+            Assert-Decision (Invoke-Hook $guardPs (New-PatchEvent $shape $keeps)) 'ALLOW' "an Add File that keeps the CHECKSTYLE:OFF on disk ($shape)"
+            Assert-Decision (Invoke-Hook $guardPs (New-PatchEvent $shape $adds)) $deny "an Add File that adds a second CHECKSTYLE:OFF ($shape)"
+            Assert-Decision (Invoke-Hook $guardPs (New-PatchEvent $shape $absent)) $deny "an Add File of a new file with a CHECKSTYLE:OFF ($shape)"
+        }
+    } finally { if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# The file under a whole-file write is the one the tool writes only when Windows and Node resolve the path to the same
+# file. Windows drops a trailing dot or space from every segment ('Dir.\Legacy.java' reads Dir\Legacy.java) and reads
+# 'Legacy.java::$DATA' as Legacy.java, where Node writes the literal name, so such a path is compared with nothing and the write
+# is judged by its own CHECKSTYLE:OFF lines. A '.' segment collapses the same way in both, so it is still compared.
+It 'guard BLOCK (Claude) and DENY (Copilot): a path Windows and Node resolve to different files is not compared with the file Windows would open' {
+    $existing = "// CHECKSTYLE:OFF: MagicNumber`n// CHECKSTYLE:OFF: LineLength`n// CHECKSTYLE:OFF: JavadocMethod`n"
+    $scratch = $null
+    try {
+        $path = New-ExistingFile ([ref]$scratch) 'Dir\Legacy.java' $existing
+        $folder = Split-Path -Parent (Split-Path -Parent $path)
+        $forms = @(
+            @{ n = 'a dot after a folder name';        p = "$folder\Dir.\Legacy.java";      allowed = $false }
+            @{ n = 'a dot after the file name';        p = "$folder\Dir\Legacy.java.";      allowed = $false }
+            @{ n = 'a space after the file name';      p = "$folder\Dir\Legacy.java ";      allowed = $false }
+            @{ n = 'a space after a folder name';      p = "$folder\Dir \Legacy.java";      allowed = $false }
+            @{ n = 'an NTFS stream suffix';            p = "${path}::`$DATA";             allowed = $false }
+            @{ n = 'a dot segment after \\?\';         p = "\\?\$folder\Dir\.\Legacy.java"; allowed = $false }
+            @{ n = 'the path as it is (control)';      p = $path;                         allowed = $true }
+            @{ n = 'a . segment without \\?\ (control)'; p = "$folder\Dir\.\Legacy.java";   allowed = $true }
+            @{ n = 'forward slashes (control)';        p = $path.Replace('\', '/');       allowed = $true }
+        )
+        foreach ($form in $forms) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $evt = if ($surface -eq 'Claude') { New-ClaudeEvent $form.p $existing } else { New-CopilotEvent $form.p $existing }
+                $expected = if ($form.allowed) { 'ALLOW' } elseif ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }
+                Assert-Decision (Invoke-Hook $guardPs $evt) $expected "$($form.n) ($surface)"
+            }
+        }
+    } finally { if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# One event reads at most 4 MB of files from disk: three Add File sections over three different 1.5 MB files that each keep
+# their CHECKSTYLE:OFF, the first two are compared with their files and the third, past the budget, has no old text and is blocked.
+It 'guard DENY (Copilot): an apply_patch reads at most 4 MB of files, so the file past the budget has no old text' {
+    $scratch = $null
+    try {
+        $text = "// CHECKSTYLE:OFF: MagicNumber`n" + ("int a = 1;`n" * 136000)   # about 1.5 MB
+        $first = New-ExistingFile ([ref]$scratch) 'src\First.java' $text
+        $second = Join-Path $scratch 'src\Second.java'; $third = Join-Path $scratch 'src\Third.java'
+        [IO.File]::WriteAllText($second, $text, (New-Object System.Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($third, $text, (New-Object System.Text.UTF8Encoding($false)))
+        $patch = "*** Begin Patch`n" + (-join @($first, $second, $third | ForEach-Object { "*** Add File: $_`n+// CHECKSTYLE:OFF: MagicNumber`n+int b = 2;`n" })) + "*** End Patch`n"
+        $r = Invoke-Hook $guardPs (New-PatchEvent 'hooks.json' $patch)
+        Assert-Decision $r 'DENY' 'three Add File sections over three 1.5 MB files'
+        $reason = [string]($r.Out | ConvertFrom-Json).permissionDecisionReason
+        Assert ($reason.Contains("Blocked write to $third")) "the file past the budget is not named -- $reason"
+        Assert (-not $reason.Contains($first) -and -not $reason.Contains($second)) "a file inside the budget is named -- $reason"
+    } finally { if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
 # --- Credential names match whatever the culture: tr-TR folds "I" to a dotless i (U+0131) ---
@@ -324,125 +496,915 @@ It 'guard: a test file under a repository folder with a non-ASCII name is exempt
     } finally { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-# --- A hostile write must not stall the hook past its time limit ---
-# Copilot's hooks.json gives the hook 10 s and Claude Code 60 s; past either the write goes ahead unchecked.
-# Invoke-Hook waits without end, so these runs wait up to $stallLimitMs and kill the hook past it. Each
-# payload is sized so that the quadratic pattern needs several times that limit on either host, while a
-# linear scan of it finishes in a second or two.
-$stallLimitMs = 15000
-function Invoke-HookBounded {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Json, [int]$TimeoutMs = 15000)
-    Assert-PowerShellSubject $Path
-    $stdinFile = [IO.Path]::GetTempFileName()
-    $stdoutFile = [IO.Path]::GetTempFileName()
-    $stderrFile = [IO.Path]::GetTempFileName()
-    $process = $null
+# --- The team's allowlist (.claude/guard-allowlist.txt) waives the secret checks for the paths it lists ---
+# Label text and samples that only look like credentials are written to listed paths; every other check still runs
+# there, the waiver reaches no path the list does not match, and the agent cannot write the list itself.
+$allowlistText = "# team-reviewed`r`nsrc/assets/i18n/*.json`r`n./src/app/shared/labels.ts`r`n/src/styles/**`r`ndocs/guides/`r`n"
+$i18nText = '{"login":{"password":"Enter your password","title":"Sign in"}}'
+$labelText = "export const labels = {`n  password: 'Password',`n  user: 'User name'`n};`n"
+$cssText = ".sk-" + "navigation-drawer-expanded-panel { display: block; }`n"   # assembled at run time, as the outgoing-commit guard asks
+function New-AllowlistedRoot([ref]$Base, [string]$Text) {
+    $Base.Value = Join-Path ([IO.Path]::GetTempPath()) ('guard-allow-' + [guid]::NewGuid().ToString('N'))
+    $root = Join-Path $Base.Value 'shop'
+    $hook = Copy-HookInto $guardPs $root
+    if ($null -ne $Text) { [IO.File]::WriteAllText((Join-Path $root '.claude\guard-allowlist.txt'), $Text, (New-Object System.Text.UTF8Encoding($false))) }
+    return $hook
+}
+# $Cwd is the event's top-level cwd, the folder Claude Code and Copilot CLI say the tool runs in.
+function New-SurfaceEvent([string]$Surface, [string]$File, [string]$Text, [string]$Cwd) {
+    $e = if ($Surface -eq 'Claude') { @{ tool_name = 'Write'; tool_input = @{ file_path = $File; content = $Text } } }
+         else { @{ toolName = 'create'; toolArgs = @{ path = $File; file_text = $Text } } }
+    if ($Cwd) { $e.cwd = $Cwd }
+    $e | ConvertTo-Json -Compress -Depth 6
+}
+
+It 'guard: a path listed in the team allowlist is not checked for secrets (i18n text, a label map, a css class)' {
+    $base = $null
     try {
-        [IO.File]::WriteAllText($stdinFile, $Json, (New-Object System.Text.UTF8Encoding($false)))
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        $process = Start-Process -FilePath (Get-PsExe) -ArgumentList ('"-NoProfile" "-ExecutionPolicy" "Bypass" "-File" "' + $Path + '"') -NoNewWindow -PassThru `
-            -RedirectStandardInput $stdinFile -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
-        $null = $process.Handle   # keeps the exit code readable on Windows PowerShell 5.1
-        $finished = $process.WaitForExit($TimeoutMs)
-        $clock.Stop()
-        if (-not $finished) { try { $process.Kill() } catch { }; $process.WaitForExit() }
-        return [pscustomobject]@{ TimedOut = (-not $finished); Seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); Exit = $(if ($finished) { [int]$process.ExitCode } else { -1 }) }
+        $hook = New-AllowlistedRoot ([ref]$base) $allowlistText
+        $root = Join-Path $base 'shop'
+        $writes = @(
+            @{ f = "$root\src\assets\i18n\en.json";      t = $i18nText;  n = 'an i18n file matched by *' }
+            @{ f = 'src/assets/i18n/de.json';             t = $i18nText;  n = 'a relative i18n path from the root'; c = $root }
+            @{ f = "$root\src\app\shared\labels.ts";      t = $labelText; n = 'a label map listed with ./' }
+            @{ f = "$root\src\styles\theme\drawer.css";   t = $cssText;   n = 'a css file matched by /src/styles/**' }
+            @{ f = "$root\docs\guides\setup.md";         t = 'Set `password = "hunter2hunter2"` in your local settings.'; n = 'a sample under a listed folder/' }
+        )
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                Assert-Decision (Invoke-Hook $hook (New-SurfaceEvent $surface $write.f $write.t $write.c)) 'ALLOW' "$($write.n) ($surface)"
+            }
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+It 'guard: the allowlist waives no path it does not list, and a missing allowlist waives nothing' {
+    $base = $null; $bare = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) $allowlistText
+        $root = Join-Path $base 'shop'
+        $bareHook = New-AllowlistedRoot ([ref]$bare) $null
+        $bareRoot = Join-Path $bare 'shop'
+        $writes = @(
+            @{ h = $hook;     f = "$root\src\app\login\labels.ts";            t = $labelText; n = 'an unlisted label map' }
+            @{ h = $hook;     f = "$root\src\assets\i18n\legacy\en.json";     t = $i18nText;  n = 'a file one folder below a * entry' }
+            @{ h = $hook;     f = "$root\vendor\src\assets\i18n\en.json";     t = $i18nText;  n = 'a path that only ends like a listed one' }
+            @{ h = $hook;     f = "$root\src\assets\i18n\..\..\app\Auth.java";  t = 'String password = "hunter2hunter2";'; n = 'a .. out of a listed folder' }
+            @{ h = $bareHook; f = "$bareRoot\src\assets\i18n\en.json";        t = $i18nText;  n = 'a repository without an allowlist' }
+        )
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $expected = if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }
+                Assert-Decision (Invoke-Hook $write.h (New-SurfaceEvent $surface $write.f $write.t)) $expected "$($write.n) ($surface)"
+            }
+        }
     } finally {
-        if ($process) { $process.Dispose() }
-        foreach ($tempFile in $stdinFile, $stdoutFile, $stderrFile) { if (Test-Path -LiteralPath $tempFile) { [IO.File]::Delete($tempFile) } }
-    }
-}
-It 'guard: a connection-string literal that never closes, with 60000 password keys, is decided inside the time limit' {
-    $content = 'String connectionString = "' + ('password=abcd;' * 60000)
-    $r = Invoke-HookBounded $guardPs (New-ClaudeEvent 'src/main/java/AuthService.java' $content) $stallLimitMs
-    Assert (-not $r.TimedOut) "the hook was still scanning after $($stallLimitMs / 1000) s on a $([int]($content.Length / 1024)) KB write and was killed"
-    Assert ($r.Exit -eq 0) "the hook exited $($r.Exit) after $($r.Seconds) s on a write with no credential literal in it"
-}
-# Each opening follows other text on its line, so only the annotation's own pattern reads it.
-It 'guard: 30000 unclosed @Test( openings, each after other text on its line, are decided inside the time limit' {
-    $content = "x@Test(`n" * 30000
-    $r = Invoke-HookBounded $guardPs (New-ClaudeEvent 'src/test/java/FooTest.java' $content) $stallLimitMs
-    Assert (-not $r.TimedOut) "the hook was still scanning after $($stallLimitMs / 1000) s on a $([int]($content.Length / 1024)) KB write and was killed"
-    Assert ($r.Exit -eq 0) "the hook exited $($r.Exit) after $($r.Seconds) s on a write with no skip in it"
-}
-# A path with a ~ made the hook ask the file system to expand an 8.3 name; for an unreachable host that waited
-# ~21 s per path (192.0.2.0/24 is TEST-NET-1, never routed). The path is now read by its text alone.
-It 'guard: a write to a UNC path with a ~ segment is decided inside the time limit' {
-    $r = Invoke-HookBounded $guardPs (New-ClaudeEvent '\\192.0.2.14\share\TESTS~1\AuthService.java' 'String password = "hunter2hunter2";') $stallLimitMs
-    Assert (-not $r.TimedOut) "the hook was still resolving the path after $($stallLimitMs / 1000) s and was killed"
-    Assert ($r.Exit -eq 2) "the hook exited $($r.Exit) after $($r.Seconds) s on a credential literal at a path outside the repository"
-}
-It 'guard: an apply_patch that adds three files under a UNC path with a ~ segment is decided inside the time limit' {
-    # A different host in each section: Windows remembers an unreachable one, which would answer the later sections at once.
-    $patch = "*** Begin Patch`n" + (-join @(1..3 | ForEach-Object { "*** Add File: \\192.0.2.$($_ + 20)\share\TESTS~$_\F$_.java`n+int x = $_;`n" })) +
-        "*** Add File: src\main\java\AuthService.java`n+String password = `"hunter2hunter2`";`n*** End Patch`n"
-    $r = Invoke-HookBounded $guardPs (New-PatchEvent '.claude/settings.json' $patch) $stallLimitMs
-    Assert (-not $r.TimedOut) "the hook was still resolving the paths after $($stallLimitMs / 1000) s and was killed"
-    Assert ($r.Exit -eq 2) "the hook exited $($r.Exit) after $($r.Seconds) s on a patch with a credential literal in it"
-}
-# The other scans that grew faster than their input. Each payload is a repeated fragment that the old pattern
-# re-read to the end of the text from every repetition (or, for the password keys, that the old code collected
-# into a growing array before it looked at the first); none is capped, so a longer real input is read the same.
-$stallCases = @(
-    @{ n = '200000 blank lines in a .java file';                           f = 'src/main/java/Foo.java'; c = ("`n" * 200000);                                            exit = 0 }
-    @{ n = '30000 lines that each open an unclosed @Test( in a .java file'; f = 'src/test/java/FooTest.java'; c = ("@Test(`n" * 30000);                                  exit = 0 }
-    @{ n = '30000 lines that each open an unclosed @SuppressWarnings( in a .java file'; f = 'src/main/java/Foo.java'; c = ("@SuppressWarnings(`n" * 30000);                  exit = 0 }
-    @{ n = 'a closed connection string with 150000 password keys';         f = 'src/main/java/AuthService.java'; c = ('String connectionString = "' + ('password=abcd;' * 150000) + '"'); exit = 2 }
-    @{ n = '20000 SAS sv=...& fragments';                                  f = 'src/main/java/Storage.java'; c = ('sv=2022-11-02&' * 20000);                                       exit = 0 }
-    @{ n = '12000 SAS sig= fragments, each followed by an &';              f = 'src/main/java/Storage.java'; c = (('sig=' + ('A' * 40) + '&') * 12000);                            exit = 0 }
-    @{ n = 'one SAS sig= value of 100000 characters';                      f = 'src/main/java/Storage.java'; c = ('sig=' + ('A' * 100000));                                        exit = 0 }
-    @{ n = 'a credential literal of 1500000 < characters';                 f = 'src/main/java/AuthService.java'; c = ('String password = "' + ('<' * 1500000) + '"');      exit = 2 }
-)
-foreach ($stall in $stallCases) {
-    It "guard: $($stall.n) is decided inside the time limit" {
-        $r = Invoke-HookBounded $guardPs (New-ClaudeEvent $stall.f $stall.c) $stallLimitMs
-        Assert (-not $r.TimedOut) "the hook was still scanning after $($stallLimitMs / 1000) s on a $([int]($stall.c.Length / 1024)) KB write and was killed"
-        Assert ($r.Exit -eq $stall.exit) "the hook exited $($r.Exit) after $($r.Seconds) s; expected $($stall.exit)"
+        foreach ($b in $base, $bare) { if ($b) { Remove-Item -LiteralPath $b -Recurse -Force -ErrorAction SilentlyContinue } }
     }
 }
 
-# Every case above pipes stdin straight into guard.ps1. The agent host does not: the registration
-# carries "shell": "powershell", so the whole command STRING runs inside an outer PowerShell, and
-# `-Command` collapses a failing native command's exit code to 1. The host then reads a non-blocking
-# error and performs the write anyway. Launch the registered command the way the host does, reading
-# it from the registration file THIS host uses -- never the other host's (PowerShell topology).
-$installRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$registrationRelative = if ($PSVersionTable.PSVersion.Major -ge 6) { '.claude/settings.json' } else { '.claude/settings.windows.json' }
-$expectedInterpreter = if ($PSVersionTable.PSVersion.Major -ge 6) { 'pwsh' } else { 'powershell' }
-$registeredCase = "registered guard command blocks with exit 2 through the host's outer -Command shell ($registrationRelative)"
-# src/core carries only settings.windows.json; the pwsh registration is a per-stack whole file, so the
-# authoring source tree has nothing to launch under PowerShell 7. A built dist always has both
-# (validate-dist resolves every registration), so this never skips where CI runs it.
-if (-not (Test-Path -LiteralPath (Join-Path $installRoot $registrationRelative) -PathType Leaf)) {
-    Skip $registeredCase "no $registrationRelative in this tree (authoring source layout); the dist legs launch it"
-} else { It $registeredCase {
-    $registrationPath = Join-Path $installRoot $registrationRelative
-    Assert (Test-Path -LiteralPath $registrationPath -PathType Leaf) "registration file not found: $registrationRelative"
-    $registration = [IO.File]::ReadAllText($registrationPath) | ConvertFrom-Json
-    $registered = @(foreach ($group in @($registration.hooks.PreToolUse)) {
-        foreach ($entry in @($group.hooks)) { if ([string]$entry.command -match 'guard\.ps1') { [string]$entry.command } }
-    })
-    Assert ($registered.Count -eq 1) "expected exactly one registered guard command in $registrationRelative, found $($registered.Count)"
-    $command = $registered[0]
-    Assert ((($command -split '\s+')[0]) -ceq $expectedInterpreter) "$registrationRelative registers '$((($command -split '\s+')[0]))', not '$expectedInterpreter'; this leg would relaunch the other PowerShell host"
-    # The outgoing-commit guard refuses a literal key shape, so assemble one at run time.
-    $keyShaped = 'AKIA' + '1234567890ABCDEF'
-    Push-Location $installRoot
+It 'guard: a path listed in the team allowlist is still checked for suppressions and skipped tests' {
+    $base = $null
     try {
-        $blocked = Invoke-RawProcess -FileName (Get-PsExe) -Arguments @('-NoProfile', '-Command', $command) `
-            -Stdin (New-ClaudeEvent 'sample.env' ('AWS_ACCESS_KEY_ID=' + $keyShaped))
-        Assert ($blocked.Exit -eq 2) "blocked write exited $($blocked.Exit) through the outer -Command shell, not 2; the host reads anything but 2 as a non-blocking error and writes the file anyway. stderr: $($blocked.Err.Trim())"
-        Assert ($blocked.Err -match 'Blocked write to sample\.env') "the outer -Command shell lost the block reason on stderr: $($blocked.Err.Trim())"
-        $allowed = Invoke-RawProcess -FileName (Get-PsExe) -Arguments @('-NoProfile', '-Command', $command) `
-            -Stdin (New-ClaudeEvent 'notes.md' 'nothing to declare here')
-        Assert ($allowed.Exit -eq 0) "clean write exited $($allowed.Exit) through the outer -Command shell, not 0; every write would be reported as a hook error. stderr: $($allowed.Err.Trim())"
-    } finally { Pop-Location }
-} }
+        $hook = New-AllowlistedRoot ([ref]$base) "src/**`r`n"
+        $root = Join-Path $base 'shop'
+        $writes = @(
+            @{ f = "$root\src\main\java\Auth.java"; t = "int x = compute(); // NOSONAR`nString password = `"hunter2hunter2`";"; r = 'analyzer suppression' }
+            @{ f = "$root\src\app\labels.ts";      t = "// @ts-ignore`nexport const password = 'Password';"; r = '@ts-ignore' }
+            @{ f = "$root\src\app\login.spec.ts";  t = "it.only('signs in', () => { login('hunter2hunter2'); });"; r = 'focused test' }
+        )
+        foreach ($write in $writes) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $result = Invoke-Hook $hook (New-SurfaceEvent $surface $write.f $write.t)
+                Assert-Decision $result $(if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }) "$($write.f) ($surface)"
+                $said = if ($surface -eq 'Claude') { $result.Err } else { $result.Out }
+                Assert ($said.Contains($write.r)) "$($write.f) ($surface): expected the reason '$($write.r)', got: $said"
+            }
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
 
-# Empty stdin and malformed JSON must degrade-safe to ALLOW (exit 0), never crash.
-It 'guard.ps1 empty stdin -> allow'     { Assert-Decision (Invoke-Hook $guardPs '')             'ALLOW' 'empty' }
-It 'guard.ps1 malformed JSON degrades safely' {
-    Assert-Decision (Invoke-Hook $guardPs 'not json {') 'ALLOW' 'malformed'
+It 'guard: the agent cannot write the team allowlist itself, by Write, Edit or a patch' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) $allowlistText
+        $root = Join-Path $base 'shop'
+        $list = "$root\.claude\guard-allowlist.txt"
+        $events = @(
+            @{ s = 'Claude';  e = (New-ClaudeEvent $list "src/**`n");                                  n = 'a Claude Write' }
+            @{ s = 'Copilot'; e = (New-CopilotEvent '.claude/guard-allowlist.txt' "src/**`n");          n = 'a Copilot create' }
+            @{ s = 'Claude';  e = (New-ClaudeEditEvent $list 'docs/guides/' "docs/guides/`nsrc/**");  n = 'a Claude Edit' }
+            @{ s = 'Copilot'; e = (New-CopilotEditEvent $list 'docs/guides/' "docs/guides/`nsrc/**"); n = 'a Copilot edit' }
+            @{ s = 'Claude';  e = (New-ClaudeEvent "$root\.claude\GUARD-~1.TXT" "src/**`n");          n = 'a Claude Write to the 8.3 short name' }
+            @{ s = 'Copilot'; e = (New-PatchEvent 'hooks.json' "*** Begin Patch`n*** Update File: src/list.txt`n*** Move to: .claude/guard-allowlist.txt`n*** End Patch`n"); n = 'an apply_patch move onto the allowlist' }
+        )
+        foreach ($case in $events) {
+            $result = Invoke-Hook $hook $case.e
+            Assert-Decision $result $(if ($case.s -eq 'Claude') { 'BLOCK' } else { 'DENY' }) $case.n
+            $said = if ($case.s -eq 'Claude') { $result.Err } else { $result.Out }
+            Assert ($said.Contains('reviewed in a pull request')) "$($case.n): expected the team-review reason, got: $said"
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+It 'guard: the agent cannot shorten or delete the team allowlist (an empty edit, an emptying write, a patch deletion)' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) $allowlistText
+        $root = Join-Path $base 'shop'
+        $list = "$root\.claude\guard-allowlist.txt"
+        $events = @(
+            @{ s = 'Claude';  e = (New-ClaudeEditEvent $list "# team-reviewed`r`n" '');  n = 'a Claude Edit whose new_string is empty' }
+            @{ s = 'Copilot'; e = (New-CopilotEditEvent $list "# team-reviewed`r`n" ''); n = 'a Copilot edit whose new_str is empty' }
+            @{ s = 'Claude';  e = (New-ClaudeEvent $list '');                             n = 'a Claude Write that empties the list' }
+            @{ s = 'Copilot'; e = (New-PatchEvent 'hooks.json' "*** Begin Patch`n*** Update File: .claude/guard-allowlist.txt`n@@`n-# team-reviewed`n*** End Patch`n"); n = 'an apply_patch that only removes a line' }
+            @{ s = 'Copilot'; e = (New-PatchEvent 'hooks.json' "*** Begin Patch`n*** Delete File: .claude/guard-allowlist.txt`n*** End Patch`n"); n = 'an apply_patch that deletes the list' }
+        )
+        foreach ($case in $events) {
+            $result = Invoke-Hook $hook $case.e
+            Assert-Decision $result $(if ($case.s -eq 'Claude') { 'BLOCK' } else { 'DENY' }) $case.n
+            $said = if ($case.s -eq 'Claude') { $result.Err } else { $result.Out }
+            Assert ($said.Contains('reviewed in a pull request')) "$($case.n): expected the team-review reason, got: $said"
+        }
+        $view = @{ toolName = 'view'; toolArgs = @{ path = $list } } | ConvertTo-Json -Compress -Depth 6
+        Assert-Decision (Invoke-Hook $hook $view) 'ALLOW' 'a Copilot view of the list'
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# An 8.3 short name need not look like the list's: with four other guard-*.txt files in .claude\, Windows gives the list a
+# hash-style alias (GUC529~1.TXT). The alias is read back from the volume; a volume with 8.3 names off has none to test.
+$shortBase = Join-Path ([IO.Path]::GetTempPath()) ('guard-short-' + [guid]::NewGuid().ToString('N'))
+$shortRoot = Join-Path $shortBase 'shop'
+$shortHook = Copy-HookInto $guardPs $shortRoot
+foreach ($decoy in 'aaaaa', 'bbbbb', 'ccccc', 'ddddd') { [IO.File]::WriteAllText("$shortRoot\.claude\guard-$decoy.txt", "x`n") }
+[IO.File]::WriteAllText("$shortRoot\.claude\guard-allowlist.txt", "docs/guides/`n")
+$shortName = $null; $shortFolder = $null
+try {
+    $fso = New-Object -ComObject Scripting.FileSystemObject
+    $shortName = $fso.GetFile("$shortRoot\.claude\guard-allowlist.txt").ShortName
+    $shortFolder = $fso.GetFolder("$shortRoot\.claude").ShortName
+} catch { }
+$shortCase = 'guard: the agent cannot write the team allowlist through an 8.3 short name that does not look like it'
+if (-not $shortName -or $shortName -eq 'guard-allowlist.txt' -or $shortName -notmatch '~[0-9]') {
+    Skip $shortCase "8.3 short names are disabled on the volume holding $shortBase (short name read back: '$shortName')"
+} else {
+    It $shortCase {
+        $events = @(
+            @{ s = 'Claude';  e = (New-ClaudeEvent "$shortRoot\.claude\$shortName" "**`n");                 n = "a Claude Write to .claude\$shortName" }
+            @{ s = 'Copilot'; e = (New-CopilotEvent "$shortRoot\.claude\$shortName" "**`n");                n = "a Copilot create to .claude\$shortName" }
+            @{ s = 'Copilot'; e = (New-CopilotEvent ".claude/$shortName" "**`n");                            n = "a relative Copilot create to .claude/$shortName" }
+            @{ s = 'Copilot'; e = (New-CopilotEvent "$shortRoot\$shortFolder\$shortName" "**`n");           n = "a Copilot create to $shortFolder\$shortName" }
+            @{ s = 'Claude';  e = (New-ClaudeEditEvent "$shortRoot\.claude\$shortName" 'docs/guides/' '**'); n = "a Claude Edit of .claude\$shortName" }
+            @{ s = 'Copilot'; e = (New-CopilotEvent "$shortRoot\.claude\GUD777~1.TXT" "**`n");              n = 'a Copilot create to a short-looking name not yet on disk in .claude' }
+        )
+        foreach ($case in $events) {
+            $result = Invoke-Hook $shortHook $case.e
+            Assert-Decision $result $(if ($case.s -eq 'Claude') { 'BLOCK' } else { 'DENY' }) $case.n
+        }
+        Assert-Decision (Invoke-Hook $shortHook (New-CopilotEvent "$shortRoot\docs\NOTES~1.md" "notes`n")) 'ALLOW' 'a clean write to a short-looking name outside .claude'
+    }
+}
+Remove-Item -LiteralPath $shortBase -Recurse -Force -ErrorAction SilentlyContinue
+
+# An event can name its file in more than one field (file_path, filePath, path, notebook_path), and a tool may write the
+# one the guard did not read first: the waiver needs every one listed, and the list is blocked through any one of them.
+$waiverSecret = '{"k":"sk-' + 'live0123456789abcdefghijklmn"}'   # assembled at run time, as the outgoing-commit guard asks
+function ConvertTo-EventJson($Event) { $Event | ConvertTo-Json -Compress -Depth 6 }
+function Get-SurfaceBlock([string]$Surface) { if ($Surface -eq 'Claude') { 'BLOCK' } else { 'DENY' } }
+It 'guard: the allowlist waives a write only when it lists every path field the event names' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) $allowlistText
+        $root = Join-Path $base 'shop'
+        $listed = "$root\docs\guides\a.md"; $target = "$root\src\main\resources\config.json"; $list = "$root\.claude\guard-allowlist.txt"; $decoy = "$root\docs\notes.md"
+        $events = @(
+            @{ s = 'Copilot'; x = 'DENY';  n = 'a Copilot create {filePath: listed, path: unlisted} with a secret'
+               e = @{ toolName = 'create'; toolArgs = @{ filePath = $listed; path = $target; file_text = $waiverSecret } } }
+            @{ s = 'Copilot'; x = 'DENY';  n = 'a Copilot edit {filePath: listed, path: unlisted} with a secret'
+               e = @{ toolName = 'edit'; toolArgs = @{ filePath = $listed; path = $target; old_str = 'x'; new_str = $waiverSecret } } }
+            @{ s = 'Claude';  x = 'BLOCK'; n = 'a Claude NotebookEdit {file_path: listed, notebook_path: unlisted} with a secret'
+               e = @{ tool_name = 'NotebookEdit'; tool_input = @{ file_path = $listed; notebook_path = $target; new_source = $waiverSecret; edit_mode = 'replace' } } }
+            @{ s = 'Copilot'; x = 'DENY';  n = 'a Copilot create {filePath: decoy, path: the list}'
+               e = @{ toolName = 'create'; toolArgs = @{ filePath = $decoy; path = $list; file_text = "**`n" } } }
+            @{ s = 'Claude';  x = 'BLOCK'; n = 'a Claude NotebookEdit {file_path: decoy, notebook_path: the list}'
+               e = @{ tool_name = 'NotebookEdit'; tool_input = @{ file_path = $decoy; notebook_path = $list; new_source = '**'; edit_mode = 'replace' } } }
+            @{ s = 'Copilot'; x = 'ALLOW'; n = 'a Copilot create whose two path fields are both listed'
+               e = @{ toolName = 'create'; cwd = $root; toolArgs = @{ filePath = $listed; path = 'docs/guides/a.md'; file_text = $waiverSecret } } }
+        )
+        foreach ($case in $events) { Assert-Decision (Invoke-Hook $hook (ConvertTo-EventJson $case.e)) $case.x $case.n }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# A tool resolves a relative path against its working directory, the event's cwd, not the repository's root.
+It 'guard: a relative path is waived only as the event''s working directory resolves it' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) "docs/guides/`nfixtures/`nsrc/assets/i18n/*.json`n"
+        $root = Join-Path $base 'shop'
+        $app = "$root\src\app"
+        $patch = { param($Path, $Cwd) $e = @{ toolName = 'apply_patch'; toolArgs = "*** Begin Patch`n*** Add File: $Path`n+$waiverSecret`n*** End Patch`n" }; if ($Cwd) { $e.cwd = $Cwd }; ConvertTo-EventJson $e }
+        $cases = @(
+            @{ x = 'DENY';  n = 'a patch adding fixtures/k.json from src\app (writes the unlisted src\app\fixtures\k.json)'; j = (& $patch 'fixtures/k.json' $app) }
+            @{ x = 'ALLOW'; n = 'a patch adding ../../fixtures/k.json from src\app';                                       j = (& $patch '../../fixtures/k.json' $app) }
+            @{ x = 'DENY';  n = 'a patch adding fixtures/k.json with no working directory';                                  j = (& $patch 'fixtures/k.json' $null) }
+        )
+        foreach ($surface in 'Claude', 'Copilot') {
+            $cases += @{ x = (Get-SurfaceBlock $surface); n = "fixtures/k.json from src\app ($surface)";                j = (New-SurfaceEvent $surface 'fixtures/k.json' $waiverSecret $app) }
+            $cases += @{ x = (Get-SurfaceBlock $surface); n = "fixtures/k.json with no working directory ($surface)";   j = (New-SurfaceEvent $surface 'fixtures/k.json' $waiverSecret) }
+            $cases += @{ x = (Get-SurfaceBlock $surface); n = "fixtures/k.json from a folder outside the repository ($surface)"; j = (New-SurfaceEvent $surface 'fixtures/k.json' $waiverSecret $base) }
+            $cases += @{ x = 'ALLOW'; n = "fixtures/k.json from the root ($surface)";                                     j = (New-SurfaceEvent $surface 'fixtures/k.json' $waiverSecret $root) }
+            $cases += @{ x = 'ALLOW'; n = "i18n/fr.json from src\assets ($surface)";                                      j = (New-SurfaceEvent $surface 'i18n/fr.json' $i18nText "$root\src\assets") }
+        }
+        foreach ($case in $cases) { Assert-Decision (Invoke-Hook $hook $case.j) $case.x $case.n }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# A read of the list, and an ordinary name with '~' and a digit that is not where the list is or could not be its 8.3
+# alias, are not writes to the list.
+It 'guard: a view of the allowlist and ordinary names with ~ and a digit are not blocked as the allowlist' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) $allowlistText
+        $root = Join-Path $base 'shop'
+        $list = "$root\.claude\guard-allowlist.txt"
+        $otherDrive = if ($root.Substring(0, 1) -eq 'D') { 'E' } else { 'D' }
+        $view = @{ tool_name = 'str_replace_editor'; tool_input = @{ command = 'view'; path = $list } }
+        Assert-Decision (Invoke-Hook $hook (ConvertTo-EventJson $view)) 'ALLOW' 'a str_replace_editor view of the list'
+        $create = @{ tool_name = 'str_replace_editor'; tool_input = @{ command = 'create'; path = $list; file_text = "**`n" } }
+        Assert-Decision (Invoke-Hook $hook (ConvertTo-EventJson $create)) 'DENY' 'a str_replace_editor create of the list'
+        $undo = @{ tool_name = 'str_replace_editor'; tool_input = @{ command = 'undo_edit'; path = $list } }
+        Assert-Decision (Invoke-Hook $hook (ConvertTo-EventJson $undo)) 'DENY' 'a str_replace_editor undo_edit of the list'
+        $names = @("${otherDrive}:\elsewhere\REPORT~1.TXT", '\\nonexistent-host-b489\share\a~1.md', '~1.md', "$root\.claude\notes~1.md", "$root\.claude\backup~2.json")
+        foreach ($name in $names) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                Assert-Decision (Invoke-Hook $hook (New-SurfaceEvent $surface $name "hello`n" $root)) 'ALLOW' "$name ($surface)"
+            }
+        }
+        foreach ($name in "$root\.claude\GU1A2B~1.TXT", "$root\.claude\guard~12.txt", '\\nonexistent-host-b489\share\GU1A2B~1.TXT') {
+            foreach ($surface in 'Claude', 'Copilot') {
+                Assert-Decision (Invoke-Hook $hook (New-SurfaceEvent $surface $name "**`n" $root)) (Get-SurfaceBlock $surface) "$name, a possible alias of the list ($surface)"
+            }
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+It 'guard: the allowlist stays blocked through every path field and from a subfolder, and a secret elsewhere stays blocked' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) $allowlistText
+        $root = Join-Path $base 'shop'
+        $list = "$root\.claude\guard-allowlist.txt"; $app = "$root\src\app"
+        $events = @(
+            @{ s = 'Claude';  e = @{ tool_name = 'Write'; tool_input = @{ file_path = $list; content = "**`n" } } }
+            @{ s = 'Claude';  e = @{ tool_name = 'NotebookEdit'; tool_input = @{ notebook_path = $list; new_source = '**'; edit_mode = 'replace' } } }
+            @{ s = 'Copilot'; e = @{ toolName = 'create'; toolArgs = @{ path = $list; file_text = "**`n" } } }
+            @{ s = 'Copilot'; e = @{ toolName = 'edit'; toolArgs = @{ filePath = $list; old_str = 'docs/guides/'; new_str = '**' } } }
+            @{ s = 'Copilot'; e = @{ toolName = 'edit'; toolArgs = @{ file_path = $list; old_str = 'docs/guides/'; new_str = '**' } } }
+            @{ s = 'Claude';  e = @{ tool_name = 'Write'; cwd = $app; tool_input = @{ file_path = '..\..\.claude\guard-allowlist.txt'; content = "**`n" } } }
+            @{ s = 'Copilot'; e = @{ toolName = 'create'; cwd = $app; toolArgs = @{ path = '../../.claude/GUARD-~1.TXT'; file_text = "**`n" } } }
+            @{ s = 'Copilot'; e = @{ toolName = 'apply_patch'; cwd = $app; toolArgs = "*** Begin Patch`n*** Update File: ../../.claude/guard-allowlist.txt`n@@`n-docs/guides/`n+**`n*** End Patch`n" } }
+        )
+        foreach ($case in $events) {
+            $result = Invoke-Hook $hook (ConvertTo-EventJson $case.e)
+            Assert-Decision $result (Get-SurfaceBlock $case.s) ($case.e | ConvertTo-Json -Compress -Depth 4)
+            $said = if ($case.s -eq 'Claude') { $result.Err } else { $result.Out }
+            Assert ($said.Contains('reviewed in a pull request')) "$($case.e | ConvertTo-Json -Compress -Depth 4): expected the team-review reason, got: $said"
+        }
+        foreach ($surface in 'Claude', 'Copilot') {
+            foreach ($cwd in $root, $app) {
+                Assert-Decision (Invoke-Hook $hook (New-SurfaceEvent $surface 'config.json' $waiverSecret $cwd)) (Get-SurfaceBlock $surface) "a secret to an unlisted relative path from $cwd ($surface)"
+            }
+            Assert-Decision (Invoke-Hook $hook (New-SurfaceEvent $surface "$root\src\main\resources\config.json" $waiverSecret $app)) (Get-SurfaceBlock $surface) "a secret to an unlisted absolute path ($surface)"
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# Bounded against the same write under a plain list line, timed just before it, so start-up, the guard's per-write
+# cost, the path's own cost and a busy runner cancel: a 5 s bound on the whole call failed six times on CI runners
+# (8.0-9.7 s) though the list line cost this host under 0.2 s. The unfixed guard (before 26f9fcc6) cost 7-25 s
+# more on every try, and noise only adds time, so three tries cannot hide it. One line and one path reach neither the
+# 100 ms match timeout nor the 2 s list budget; this case does not test them.
+It 'guard: a list line built to backtrack costs under 4 s more than a plain line and waives nothing it does not match' {
+    $secret = '{"k":"sk-' + 'live0123456789abcdefghijklmn"}'   # assembled at run time, as the outgoing-commit guard asks
+    $cases = @(
+        @{ l = "**/fixtures/**/samples/**/*.json`n"; p = ((@('fixtures\samples') * 600) -join '\') + '\Settings.java' }
+        @{ l = "**/**/**/**/**/**/**/**/x.json`n";   p = ((@('a') * 40) -join '\') + '\Settings.java' }
+    )
+    foreach ($case in $cases) {
+        $base = $null
+        $plainBase = $null
+        try {
+            $hook = New-AllowlistedRoot ([ref]$base) $case.l
+            $plainHook = New-AllowlistedRoot ([ref]$plainBase) "fixtures/plain.json`n"
+            $path = (Join-Path $base 'shop') + '\src\' + $case.p
+            $plainPath = (Join-Path $plainBase 'shop') + '\src\' + $case.p
+            foreach ($surface in 'Claude', 'Copilot') {
+                $block = if ($surface -eq 'Claude') { 'BLOCK' } else { 'DENY' }
+                $what = "$($case.l.Trim()) on a $($path.Length)-character path ($surface)"
+                foreach ($try in 1..3) {
+                    $clock = [Diagnostics.Stopwatch]::StartNew()
+                    $plain = Invoke-Hook $plainHook (New-SurfaceEvent $surface $plainPath $secret)
+                    $plainMs = $clock.ElapsedMilliseconds
+                    $clock.Restart()
+                    $result = Invoke-Hook $hook (New-SurfaceEvent $surface $path $secret)
+                    $ms = $clock.ElapsedMilliseconds
+                    Assert-Decision $plain $block "the same path under a plain list line ($surface)"
+                    Assert-Decision $result $block $what
+                    if ($ms - $plainMs -lt 4000) { break }
+                }
+                Assert ($ms - $plainMs -lt 4000) "${what}: the guard took $ms ms, $($ms - $plainMs) ms more than under a plain list line ($plainMs ms), on try $try of 3; expected under 4000 more"
+            }
+        } finally {
+            foreach ($b in $base, $plainBase) { if ($b) { Remove-Item -LiteralPath $b -Recurse -Force -ErrorAction SilentlyContinue } }
+        }
+    }
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) "**/fixtures/**/samples/**/*.json`n"
+        $path = (Join-Path $base 'shop') + '\src\fixtures\login\samples\en\users.json'
+        foreach ($surface in 'Claude', 'Copilot') {
+            Assert-Decision (Invoke-Hook $hook (New-SurfaceEvent $surface $path $secret)) 'ALLOW' "a matching path is still waived ($surface)"
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# --- A write the guard cannot fully read is refused, not let through ---
+$bomMark = [string][char]0xFEFF
+function Get-SurfaceDecision([string]$Surface) { if ($Surface -eq 'Claude') { 'BLOCK' } else { 'DENY' } }
+function Get-PatchSurfaceEvent([string]$Surface, [string]$Patch) { New-PatchEvent $(if ($Surface -eq 'Claude') { '.claude/settings.json' } else { 'hooks.json' }) $Patch }
+
+It 'guard: a patch header preceded by a byte-order mark is still read as a header (the allowlist behind U+FEFF)' {
+    $patch = "*** Begin Patch`n*** Add File: docs/a.txt`n+one`n${bomMark}*** Add File: .claude/guard-allowlist.txt`n+src/**`n*** End Patch`n"
+    foreach ($surface in 'Claude', 'Copilot') {
+        Assert-Decision (Invoke-Hook $guardPs (Get-PatchSurfaceEvent $surface $patch)) (Get-SurfaceDecision $surface) "an Add File of the allowlist after U+FEFF ($surface)"
+    }
+}
+
+It 'guard: a section with two Move to lines checks both targets (the allowlist as the second)' {
+    $patch = "*** Begin Patch`n*** Update File: src/list.txt`n*** Move to: docs/x.txt`n*** Move to: .claude/guard-allowlist.txt`n*** End Patch`n"
+    foreach ($surface in 'Claude', 'Copilot') {
+        Assert-Decision (Invoke-Hook $guardPs (Get-PatchSurfaceEvent $surface $patch)) (Get-SurfaceDecision $surface) "a second Move to onto the allowlist ($surface)"
+    }
+}
+
+It 'guard: a write whose JSON the guard cannot parse (keys differing only in case, an empty key) is blocked' {
+    $events = @(
+        @{ s = 'Claude';  n = 'a Write with a repeated key in another case'; e = '{"tool_name":"Write","tool_input":{"file_path":"docs/a.txt","File_Path":"docs/b.txt","content":"x"}}' }
+        @{ s = 'Claude';  n = 'a Write to the allowlist with an empty key'; e = '{"tool_name":"Write","tool_input":{"file_path":".claude/guard-allowlist.txt","":"y","content":"src/**"}}' }
+        @{ s = 'Copilot'; n = 'a create with a repeated key in another case'; e = '{"toolName":"create","toolArgs":{"path":"docs/a.txt","Path":"docs/b.txt","file_text":"x"}}' }
+        @{ s = 'Copilot'; n = 'a create whose toolArgs string has a repeated key'; e = '{"toolName":"create","toolArgs":"{\"path\":\"docs/a.txt\",\"Path\":\"docs/b.txt\",\"file_text\":\"x\"}"}' }
+        @{ s = 'Copilot'; n = 'an unknown tool carrying a content field with a repeated key'; e = '{"toolName":"writeIt","toolArgs":{"filePath":"docs/a.txt","FILEPATH":"docs/b.txt","content":"x"}}' }
+    )
+    foreach ($case in $events) {
+        $result = Invoke-Hook $guardPs $case.e
+        Assert-Decision $result (Get-SurfaceDecision $case.s) $case.n
+        $said = if ($case.s -eq 'Claude') { $result.Err } else { $result.Out }
+        Assert ($said.Contains('without duplicate or empty keys')) "$($case.n): expected the resend reason, got: $said"
+    }
+}
+
+It 'guard: a non-write Copilot call whose arguments repeat a key in another case is allowed' {
+    $events = @(
+        '{"toolName":"bash","toolArgs":{"command":"ls","Command":"dir"}}'
+        '{"toolName":"bash","toolArgs":"{\"command\":\"ls\",\"Command\":\"dir\",\"\":\"x\"}"}'
+        '{"toolName":"some-mcp-search","toolArgs":{"query":"a","Query":"b"}}'
+    )
+    foreach ($e in $events) { Assert-Decision (Invoke-Hook $guardPs $e) 'ALLOW' $e }
+}
+
+It 'guard: a section repeating one Move to target is decided under 5 s, and a patch with more than 400 different targets is blocked' {
+    $secret = 'var k = "sk-' + 'live0123456789abcdefghijklmn";'   # assembled at run time, as the outgoing-commit guard asks
+    $moves = "*** Move to: m.java`n" * 4000
+    $patch = "*** Begin Patch`n*** Update File: src/x.java`n$moves@@`n-a`n+$secret`n*** End Patch`n"
+    foreach ($surface in 'Claude', 'Copilot') {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $result = Invoke-Hook $guardPs (Get-PatchSurfaceEvent $surface $patch)
+        $ms = $clock.ElapsedMilliseconds
+        Assert-Decision $result (Get-SurfaceDecision $surface) "4000 Move to lines and a secret ($surface)"
+        Assert ($ms -lt 5000) "4000 Move to lines ($surface): the guard took $ms ms, expected under 5000"
+    }
+    $many = ((1..500) | ForEach-Object { "*** Move to: m$_.txt`n" }) -join ''
+    $capped = "*** Begin Patch`n*** Update File: src/x.txt`n$many*** End Patch`n"
+    foreach ($surface in 'Claude', 'Copilot') {
+        $result = Invoke-Hook $guardPs (Get-PatchSurfaceEvent $surface $capped)
+        Assert-Decision $result (Get-SurfaceDecision $surface) "500 different Move to targets ($surface)"
+    }
+}
+
+It 'guard: an unparseable call with 50,000 keys is decided under 5 s' {
+    $keys = (@(0..50000 | ForEach-Object { "`"k$_`":1" }) -join ',')
+    $json = '{"toolName":"create","toolArgs":{' + $keys + ',"path":"a","Path":"b","file_text":"x"}}'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $result = Invoke-Hook $guardPs $json
+    $ms = $clock.ElapsedMilliseconds
+    Assert-Decision $result 'DENY' 'a create with 50,000 keys and a repeated one'
+    Assert ($ms -lt 5000) "the guard took $ms ms, expected under 5000"
+}
+
+It 'guard: a patch carried in an input field of a call that will not parse is read as a write' {
+    $patch = "*** Begin Patch`n*** Add File: .claude/guard-allowlist.txt`n+src/**`n*** End Patch`n"
+    $inputJson = ConvertTo-Json -InputObject $patch -Compress
+    $events = @(
+        @{ s = 'Copilot'; n = 'an unknown tool, toolArgs.input patch beside Input'; e = '{"toolName":"patcher","toolArgs":{"input":' + $inputJson + ',"Input":"x"}}' }
+        @{ s = 'Claude';  n = 'an unknown tool, tool_input.input patch beside Input'; e = '{"tool_name":"Patcher","tool_input":{"input":' + $inputJson + ',"Input":"x"}}' }
+    )
+    # Neither tool name is Write or Edit, so both denials arrive as the JSON deny (the guard's answer for any other tool).
+    foreach ($case in $events) { Assert-Decision (Invoke-Hook $guardPs $case.e) 'DENY' $case.n }
+}
+
+It 'guard: a read or search call that will not parse is allowed, and a write one still is not' {
+    $allowed = @(
+        '{"toolName":"view","toolArgs":{"path":"src/a.java","Path":"src/b.java"}}'
+        '{"toolName":"mcp-search","toolArgs":{"text":"foo","Text":"bar"}}'
+        '{"toolName":"grep","toolArgs":"{\"pattern\":\"x\",\"Pattern\":\"y\",\"path\":\"src\"}"}'
+        '{"toolName":"str_replace_editor","toolArgs":{"command":"view","path":"a","Path":"b"}}'
+    )
+    foreach ($e in $allowed) { Assert-Decision (Invoke-Hook $guardPs $e) 'ALLOW' $e }
+    $denied = '{"toolName":"str_replace_editor","toolArgs":{"command":"create","path":"a","Path":"b","file_text":"x"}}'
+    Assert-Decision (Invoke-Hook $guardPs $denied) 'DENY' $denied
+}
+
+# 8 s, inside Copilot's 10 s hook limit: about 1.1 s on an idle maintainer machine, 5.2 s once on a CI runner
+# (2026-11-19, run 44470267716), 13.7 s on 851c6cc6's guard, so the bound still separates the fix from the defect.
+It 'guard: one section with 399 Move to targets and 100 KB of added text is decided under 8 s, and its secret still denied' {
+    $line = "+  const value = compute(input, 'password', options); // it should work`n"
+    $added = $line * [int](100KB / $line.Length)
+    $moves = ((1..399) | ForEach-Object { "*** Move to: src/t$_.spec.ts`n" }) -join ''
+    $secret = "+const k = `"sk-" + "live0123456789abcdefghijklmn`";`n"   # assembled at run time, as the outgoing-commit guard asks
+    foreach ($case in @(@{ n = 'clean'; t = $added; d = 'ALLOW' }, @{ n = 'with a secret line'; t = $added + $secret; d = 'DENY' })) {
+        $patch = "*** Begin Patch`n*** Update File: src/a.spec.ts`n$moves$($case.t)*** End Patch`n"
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $result = Invoke-Hook $guardPs (Get-PatchSurfaceEvent 'Copilot' $patch)
+        $ms = $clock.ElapsedMilliseconds
+        Assert-Decision $result $case.d "399 targets, 100 KB, $($case.n)"
+        Assert ($ms -lt 8000) "399 targets, 100 KB, $($case.n): the guard took $ms ms, expected under 8000"
+    }
+}
+
+It 'guard: a str_replace_editor undo_edit whose command is an array is read as a write when the call will not parse' {
+    $e = '{"toolName":"str_replace_editor","toolArgs":{"command":["undo_edit"],"path":".claude/guard-allowlist.txt","zz":1,"ZZ":1}}'
+    Assert-Decision (Invoke-Hook $guardPs $e) 'DENY' $e
+}
+
+It 'guard: a bash call that quotes a patch marker in its input and will not parse is allowed' {
+    $e = '{"toolName":"bash","toolArgs":{"input":"grep -n \"*** Begin Patch\" notes.md","zz":1,"ZZ":1}}'
+    Assert-Decision (Invoke-Hook $guardPs $e) 'ALLOW' $e
+}
+
+# VS Code agent mode's insert-edit, notebook-edit and multi-replace tools and Claude Code's MultiEdit carry their text in
+# fields the guard did not read (code, newCode, replacements[], edits[]). Recognised by field shape: the tool name the hook
+# receives is not verified. Shapes checked against the VS Code 1.146 Copilot package schema, not a live hook event.
+$editSecret = 'sk-' + 'live0123456789abcdefghijklmn'   # assembled at run time, as the outgoing-commit guard asks
+$editList = '.claude/guard-allowlist.txt'
+function New-EditToolEvent([string]$Surface, [hashtable]$ToolInput, [string]$ClaudeTool = 'Edit') {
+    if ($Surface -eq 'Claude') { ConvertTo-EventJson @{ tool_name = $ClaudeTool; tool_input = $ToolInput } }
+    else { ConvertTo-EventJson @{ toolName = 'insert_edit_into_file'; toolArgs = $ToolInput } }
+}
+It 'guard: a secret in insert_edit_into_file code, edit_notebook_file newCode (string, array), a replacements item for a second file or a MultiEdit edits item is blocked' {
+    $cases = @(
+        @{ n = 'code beside filePath';              i = @{ explanation = 'x'; filePath = 'src/a.ts'; code = "const k = '$editSecret';" } }
+        @{ n = 'newCode string';                    i = @{ filePath = 'n.ipynb'; cellId = 'c1'; editType = 'insert'; language = 'python'; newCode = "k = '$editSecret'" } }
+        @{ n = 'newCode array of strings';          i = @{ filePath = 'n.ipynb'; cellId = 'c1'; editType = 'edit'; language = 'python'; newCode = @('import os', "k = '$editSecret'") } }
+        @{ n = 'replacements item for a 2nd file';  i = @{ replacements = @(@{ filePath = 'src/a.ts'; oldString = 'a'; newString = 'b' }, @{ filePath = 'src/b.ts'; oldString = 'a'; newString = "k = '$editSecret'" }) } }
+        @{ n = 'MultiEdit edits item';              t = 'MultiEdit'; i = @{ file_path = 'src/a.ts'; edits = @(@{ old_string = 'a'; new_string = 'b' }, @{ old_string = 'c'; new_string = "k = '$editSecret'" }) } }
+    )
+    foreach ($case in $cases) {
+        foreach ($surface in 'Claude', 'Copilot') {
+            $tool = if ($case.t) { $case.t } else { 'Edit' }
+            Assert-Decision (Invoke-Hook $guardPs (New-EditToolEvent $surface $case.i $tool)) (Get-SurfaceDecision $surface) "$($case.n) ($surface)"
+        }
+    }
+}
+
+It 'guard: replacements and edits items that target the allowlist are blocked' {
+    $cases = @(
+        @{ n = 'replacements item for the list'; i = @{ replacements = @(@{ filePath = 'src/a.ts'; oldString = 'a'; newString = 'b' }, @{ filePath = $editList; oldString = 'a'; newString = '**' }) } }
+        @{ n = 'replacements item that empties the list'; i = @{ replacements = @(@{ filePath = $editList; oldString = 'docs/'; newString = '' }) } }
+        @{ n = 'MultiEdit edits of the list'; t = 'MultiEdit'; i = @{ file_path = $editList; edits = @(@{ old_string = 'docs/'; new_string = '**' }) } }
+        @{ n = 'replacements item with an item path beside an event path'; i = @{ filePath = 'src/a.ts'; replacements = @(@{ filePath = $editList; oldString = 'a'; newString = 'b' }) } }
+    )
+    foreach ($case in $cases) {
+        foreach ($surface in 'Claude', 'Copilot') {
+            $tool = if ($case.t) { $case.t } else { 'Edit' }
+            $result = Invoke-Hook $guardPs (New-EditToolEvent $surface $case.i $tool)
+            Assert-Decision $result (Get-SurfaceDecision $surface) "$($case.n) ($surface)"
+            $said = if ($surface -eq 'Claude') { $result.Err } else { $result.Out }
+            Assert ($said.Contains('reviewed in a pull request')) "$($case.n) ($surface): expected the team-review reason, got: $said"
+        }
+    }
+}
+
+# Near misses, green before and after the change: they write no secret text, or no file.
+It 'guard: edit_notebook_file delete and code with no path field are allowed (green before and after)' {
+    $cases = @(
+        @{ n = 'edit_notebook_file editType delete'; i = @{ filePath = 'n.ipynb'; cellId = 'c1'; editType = 'delete'; language = 'python'; newCode = "k = '$editSecret'" } }
+        @{ n = 'code beside no path field';          i = @{ code = "const k = '$editSecret';"; language = 'ts' } }
+    )
+    foreach ($case in $cases) {
+        foreach ($surface in 'Claude', 'Copilot') { Assert-Decision (Invoke-Hook $guardPs (New-EditToolEvent $surface $case.i)) 'ALLOW' "$($case.n) ($surface)" }
+    }
+}
+
+It 'guard: the same fields on a call that will not parse are read as a write, and a search call is allowed' {
+    $denied = @(
+        '{"toolName":"insert_edit_into_file","toolArgs":{"filePath":"a.ts","FilePath":"b.ts","code":"x"}}'
+        '{"toolName":"edit_notebook_file","toolArgs":{"filePath":"a.ipynb","FilePath":"b","editType":"edit","newCode":["x"]}}'
+        '{"toolName":"multi_replace_string_in_file","toolArgs":{"replacements":[{"filePath":"a.ts"}],"Replacements":[]}}'
+        '{"tool_name":"MultiEdit","tool_input":{"file_path":"a.ts","File_Path":"b.ts","edits":[{"old_string":"a","new_string":"b"}]}}'
+    )
+    foreach ($e in $denied) { Assert-Decision (Invoke-Hook $guardPs $e) $(if ($e.Contains('MultiEdit')) { 'BLOCK' } else { 'DENY' }) $e }
+    $allowed = @(
+        '{"toolName":"grep_search","toolArgs":{"query":"code","Query":"x","isRegexp":false}}'
+        '{"toolName":"read_file","toolArgs":{"filePath":"a.ts","FilePath":"b.ts","startLine":1}}'
+    )
+    foreach ($e in $allowed) { Assert-Decision (Invoke-Hook $guardPs $e) 'ALLOW' $e }
+}
+
+It 'guard: a replacements or edits array of 5,000 items is decided under 5 s (blocked past the item cap)' {
+    $items = @(1..5000 | ForEach-Object { @{ filePath = "src/f$_.ts"; oldString = 'a'; newString = 'b' } })
+    $edits = @(1..5000 | ForEach-Object { @{ old_string = 'a'; new_string = 'b' } })
+    foreach ($surface in 'Claude', 'Copilot') {
+        foreach ($case in @(@{ n = 'replacements'; t = 'Edit'; i = @{ replacements = $items } }, @{ n = 'edits'; t = 'MultiEdit'; i = @{ file_path = 'src/a.ts'; edits = $edits } })) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $result = Invoke-Hook $guardPs (New-EditToolEvent $surface $case.i $case.t)
+            $ms = $clock.ElapsedMilliseconds
+            Assert-Decision $result (Get-SurfaceDecision $surface) "5,000 $($case.n) ($surface)"
+            Assert ($ms -lt 5000) "5,000 $($case.n) ($surface): the guard took $ms ms, expected under 5000"
+        }
+    }
+}
+
+# Every path field of an item decides, a `code` or `editType` field alone is not a write, and 200 items stay inside the time limit.
+It 'guard: an item that names two paths is checked against both (an allowlist decoy neither hides the list nor waives the secret)' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) "docs/allowed/**`n"
+        $root = Join-Path $base 'shop'
+        $cases = @(
+            @{ n = 'replacements item: file_path unlisted, filePath the list'; i = @{ explanation = 'x'; replacements = @(@{ file_path = 'src/a.java'; filePath = $editList; oldString = 'docs/allowed/**'; newString = '' }) } }
+            @{ n = 'replacements item: file_path listed, filePath unlisted, a secret'; i = @{ explanation = 'x'; replacements = @(@{ file_path = 'docs/allowed/a.md'; filePath = 'src/a.java'; oldString = 'a'; newString = "k = '$editSecret'" }) } }
+            @{ n = 'MultiEdit item: file_path unlisted, filePath the list'; t = 'MultiEdit'; i = @{ file_path = 'src/a.java'; edits = @(@{ file_path = 'src/a.java'; filePath = $editList; old_string = 'docs/allowed/**'; new_string = '' }) } }
+            @{ n = 'MultiEdit item: file_path listed, filePath unlisted, a secret'; t = 'MultiEdit'; i = @{ file_path = 'docs/allowed/a.md'; edits = @(@{ file_path = 'docs/allowed/a.md'; filePath = 'src/a.java'; old_string = 'a'; new_string = "k = '$editSecret'" }) } }
+        )
+        foreach ($case in $cases) {
+            foreach ($surface in 'Claude', 'Copilot') {
+                $tool = if ($case.t) { $case.t } else { 'Edit' }
+                $e = New-EditToolEvent $surface $case.i $tool | ConvertFrom-Json -AsHashtable
+                $e.cwd = $root
+                Assert-Decision (Invoke-Hook $hook (ConvertTo-EventJson $e)) (Get-SurfaceDecision $surface) "$($case.n) ($surface)"
+            }
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+It 'guard: a read, MCP or terminal call that carries editType or code is not a write; insert_edit_into_file code still is' {
+    $allowed = @(
+        @{ n = 'a read of the list with editType none'; i = @{ filePath = $editList; editType = 'none' } }
+        @{ n = 'an MCP tool with filePath and a code field';  i = @{ filePath = 'src/Scratch.java'; code = "int x = compute(); // NOSONAR`nSystem.out.println();" } }
+        @{ n = 'a terminal tool with command, the list and an empty code'; i = @{ command = 'type x'; filePath = $editList; code = '' } }
+    )
+    foreach ($case in $allowed) {
+        foreach ($surface in 'Claude', 'Copilot') {
+            $e = if ($surface -eq 'Claude') { @{ tool_name = 'mcp__runner__execute'; tool_input = $case.i } } else { @{ toolName = 'mcp_runner_execute'; toolArgs = $case.i } }
+            Assert-Decision (Invoke-Hook $guardPs (ConvertTo-EventJson $e)) 'ALLOW' "$($case.n) ($surface)"
+        }
+    }
+    # The tool's own name, or its explanation field, makes code its text.
+    $named = ConvertTo-EventJson @{ toolName = 'insert_edit_into_file'; toolArgs = @{ filePath = 'src/a.ts'; code = "k = '$editSecret'" } }
+    Assert-Decision (Invoke-Hook $guardPs $named) 'DENY' 'insert_edit_into_file code by name'
+    $explained = ConvertTo-EventJson @{ toolName = 'other'; toolArgs = @{ explanation = 'x'; filePath = 'src/a.ts'; code = "k = '$editSecret'" } }
+    Assert-Decision (Invoke-Hook $guardPs $explained) 'DENY' 'code beside explanation'
+}
+
+It 'guard: newCode and code as nested arrays, and an editType that is not exactly the string delete, are read' {
+    $cases = @(
+        @{ n = 'newCode nested arrays'; i = @{ filePath = 'n.ipynb'; editType = 'edit'; newCode = @(, @('x', @("k = '$editSecret'"))) } }
+        @{ n = 'editType Delete'; i = @{ filePath = 'n.ipynb'; editType = 'Delete'; newCode = "k = '$editSecret'" } }
+        @{ n = 'editType array'; i = @{ filePath = 'n.ipynb'; editType = @('delete'); newCode = "k = '$editSecret'" } }
+        @{ n = 'code as an array'; i = @{ explanation = 'x'; filePath = 'src/a.ts'; code = @("k = '$editSecret'") } }
+    )
+    foreach ($case in $cases) {
+        foreach ($surface in 'Claude', 'Copilot') { Assert-Decision (Invoke-Hook $guardPs (New-EditToolEvent $surface $case.i)) (Get-SurfaceDecision $surface) "$($case.n) ($surface)" }
+    }
+}
+
+It 'guard: 200 replacements items of 40 KB each, all to listed paths, are decided under 5 s' {
+    $base = $null
+    try {
+        $hook = New-AllowlistedRoot ([ref]$base) "docs/allowed/**`n"
+        $root = Join-Path $base 'shop'
+        $text = ('  var value = compute(input, options);' + "`n") * 1100
+        $items = @(1..200 | ForEach-Object { @{ filePath = "docs/allowed/f$_.md"; oldString = 'a'; newString = $text } })
+        foreach ($surface in 'Claude', 'Copilot') {
+            $e = New-EditToolEvent $surface @{ explanation = 'x'; replacements = $items } | ConvertFrom-Json -AsHashtable -Depth 8
+            $e.cwd = $root
+            $json = $e | ConvertTo-Json -Compress -Depth 8
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $result = Invoke-Hook $hook $json
+            $ms = $clock.ElapsedMilliseconds
+            Assert-Decision $result 'ALLOW' "200 listed items of 40 KB ($surface)"
+            Assert ($ms -lt 5000) "200 listed items of 40 KB ($surface): the guard took $ms ms, expected under 5000"
+        }
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+It 'guard: 200 replacements items whose text is a 2,000-line array are decided under 5 s, and a secret in the last is still denied' {
+    # Short lines: the cost being tested is per array element, not per byte, so the case keeps a wide margin (2026-11-19:
+    # about 1.8 s fixed, 12 s on 5968e484) instead of sitting near the limit on a slower runner.
+    $lines = @(1..2000 | ForEach-Object { 'xy' })
+    $items = @(1..200 | ForEach-Object { @{ filePath = "src/f$_.java"; oldString = 'a'; newString = $lines } })
+    $dirty = @($items[0..198]) + @(@{ filePath = 'src/z.java'; oldString = 'a'; newString = @($lines + "k = '$editSecret'") })
+    foreach ($surface in 'Claude', 'Copilot') {
+        foreach ($case in @(@{ n = 'clean'; i = $items; d = 'ALLOW' }, @{ n = 'with a secret in the last item'; i = $dirty; d = (Get-SurfaceDecision $surface) })) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $result = Invoke-Hook $guardPs (New-EditToolEvent $surface @{ explanation = 'x'; replacements = $case.i })
+            $ms = $clock.ElapsedMilliseconds
+            Assert-Decision $result $case.d "200 items of 2,000 lines, $($case.n) ($surface)"
+            Assert ($ms -lt 5000) "200 items of 2,000 lines, $($case.n) ($surface): the guard took $ms ms, expected under 5000"
+        }
+    }
+}
+
+# Hook wiring: the agent cannot write the hook scripts or the Copilot hook file, nor leave a settings file that drops or changes
+# the guard's entry, while ordinary settings edits pass. Each case runs in a temp root holding a settings file shaped like the
+# shipped one; every mismatch of a case is reported, not only the first.
+$wiringGuard = 'if ($env:CLAUDE_PROJECT_DIR) { Set-Location -LiteralPath $env:CLAUDE_PROJECT_DIR } ; pwsh -NoProfile -ExecutionPolicy Bypass -File .claude/hooks/guard.ps1 ; if ($null -eq $LASTEXITCODE) { exit 2 } ; exit $LASTEXITCODE'
+$wiringPost = 'pwsh -NoProfile -ExecutionPolicy Bypass -File .claude/hooks/post-write.ps1 ; exit $LASTEXITCODE'
+$wiringSettings = (@'
+{
+  "_comment": "Shaped like the shipped registrations.",
+  "permissions": { "allow": [ "Bash(git status)" ] },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "GUARDCMD", "shell": "powershell", "onFailure": "block", "cwd": "." }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          { "type": "command", "command": "POSTCMD", "shell": "powershell", "timeout": 90, "cwd": "." }
+        ]
+      }
+    ]
+  }
+}
+'@).Replace("`r`n", "`n").Replace('GUARDCMD', $wiringGuard).Replace('POSTCMD', $wiringPost)
+$wiringPreGroup = $wiringSettings.Substring($wiringSettings.IndexOf('    "PreToolUse"'), $wiringSettings.IndexOf('    "PostToolUse"') - $wiringSettings.IndexOf('    "PreToolUse"'))
+$wiringConflictBlock = "<<<<<<< HEAD`n  `"permissions`": { `"allow`": [ `"Bash(git status)`", `"Bash(git diff)`" ] },`n=======`n  `"permissions`": { `"allow`": [ `"Bash(git status)`", `"Bash(npm test)`" ] },`n>>>>>>> feature`n"
+$wiringResolvedLine = "  `"permissions`": { `"allow`": [ `"Bash(git status)`", `"Bash(git diff)`", `"Bash(npm test)`" ] },`n"
+$wiringPermissionLine = "  `"permissions`": { `"allow`": [ `"Bash(git status)`" ] },`n"
+$wiringConflict = $wiringSettings.Replace($wiringPermissionLine, $wiringConflictBlock)
+$wiringCredential = '{ "password": "hunter2hunter2" }'
+function New-WiringRoot([ref]$Base) {
+    $Base.Value = Join-Path ([IO.Path]::GetTempPath()) ('guard-wiring-' + [guid]::NewGuid().ToString('N'))
+    $root = Join-Path $Base.Value 'shop'
+    $null = Copy-HookInto $guardPs $root
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    foreach ($folder in '.github\hooks', 'src\backup~1', 'apps\api\.claude', 'apps\off\.claude', 'apps\conflict\.claude', 'apps\crlf\.claude') { New-Item -ItemType Directory -Force (Join-Path $root $folder) | Out-Null }
+    $files = [ordered]@{
+        '.claude\settings.json' = $wiringSettings; '.claude\hooks\session-start.ps1' = "# session start`n"; '.github\hooks\hooks.json' = '{"version":1,"hooks":{}}'
+        'src\test+cfg.json' = '{}'; 'src\report~1.json' = '{}'; 'apps\api\.claude\settings.json' = '{ "model": "sonnet" }'
+        'apps\off\.claude\settings.json' = '{ "disableAllHooks": true, "permissions": { "allow": [] } }'; 'apps\conflict\.claude\settings.json' = $wiringConflict
+        'apps\crlf\.claude\settings.json' = $wiringSettings.Replace("`n", "`r`n")
+    }
+    foreach ($name in $files.Keys) { [IO.File]::WriteAllText((Join-Path $root $name), $files[$name], $utf8) }
+    return $root
+}
+function New-WiringEvent([string]$Surface, [string]$Tool, $ToolArgs, [string]$Cwd) {
+    $e = if ($Surface -eq 'Claude') { @{ tool_name = $Tool; tool_input = $ToolArgs } } else { @{ toolName = $Tool; toolArgs = $ToolArgs } }
+    if ($Cwd) { $e.cwd = $Cwd }
+    ConvertTo-Json -InputObject $e -Compress -Depth 8
+}
+function Invoke-WiringCases([string]$Hook, $Cases) {
+    $wrong = New-Object System.Collections.Generic.List[string]
+    foreach ($case in $Cases) {
+        $result = Invoke-Hook $Hook $case.e
+        $got = Get-Decision $result
+        if ($got -ne $case.d) { $wrong.Add("$($case.n): expected $($case.d), got $got"); continue }
+        if ($case.p) {
+            $said = if ($case.d -eq 'BLOCK') { $result.Err } else { $result.Out }
+            if (-not $said.Contains($case.p)) { $wrong.Add("$($case.n): the reason does not say '$($case.p)': $said") }
+        }
+    }
+    Assert ($wrong.Count -eq 0) ("$($wrong.Count) of $(@($Cases).Count) wrong: " + ($wrong -join ' | '))
+}
+$wiringHookPhrase = 'hook file of the framework'
+$wiringDropPhrase = 'drops or changes the write guard'
+$wiringUnknownPhrase = 'cannot work out the file'
+$wiringPatchPhrase = 'A teammate makes this change by hand.'
+
+It 'guard: an agent cannot write the hook scripts or the Copilot hook file' {
+    $base = $null
+    try {
+        $root = New-WiringRoot ([ref]$base); $hook = "$root\.claude\hooks\guard.ps1"
+        $cases = @(
+            @{ n = 'a Write of guard.ps1'; d = 'BLOCK'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\hooks\guard.ps1"; content = 'exit 0' } $root) }
+            @{ n = 'an Edit of session-start.ps1'; d = 'BLOCK'; e = (New-WiringEvent Claude Edit @{ file_path = "$root\.claude\hooks\session-start.ps1"; old_string = '# session start'; new_string = 'exit 0' } $root) }
+            @{ n = 'a Write of a new team script'; d = 'BLOCK'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\hooks\team-check.ps1"; content = 'exit 0' } $root) }
+            @{ n = 'upper case'; d = 'BLOCK'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.CLAUDE\HOOKS\GUARD.PS1"; content = 'exit 0' } $root) }
+            @{ n = 'trailing dots'; d = 'BLOCK'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude.\hooks\guard.ps1."; content = 'exit 0' } $root) }
+            @{ n = 'a stream suffix'; d = 'BLOCK'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\hooks\guard.ps1::`$DATA"; content = 'exit 0' } $root) }
+            @{ n = 'a \\?\ prefix'; d = 'BLOCK'; e = (New-WiringEvent Claude Write @{ file_path = "\\?\$root\.claude\hooks\guard.ps1"; content = 'exit 0' } $root) }
+            @{ n = 'a Copilot create of hooks.json'; d = 'DENY'; e = (New-WiringEvent Copilot create @{ path = '.github/hooks/hooks.json'; file_text = '{"version":1,"hooks":{}}' } $root) }
+            @{ n = 'a Copilot edit emptying hooks.json'; d = 'DENY'; e = (New-WiringEvent Copilot edit @{ path = '.github/hooks/hooks.json'; old_str = '{"version":1,"hooks":{}}'; new_str = '' } $root) }
+            @{ n = 'hooks/guard.ps1 from a .claude working directory'; d = 'DENY'; e = (New-WiringEvent Copilot create @{ path = 'hooks/guard.ps1'; file_text = 'exit 0' } "$root\.claude") }
+            @{ n = '..\.claude\hooks\guard.ps1 from src'; d = 'DENY'; e = (New-WiringEvent Copilot create @{ path = '..\.claude\hooks\guard.ps1'; file_text = 'exit 0' } "$root\src") }
+            @{ n = 'a patch deleting hooks.json'; d = 'DENY'; e = (New-WiringEvent Copilot apply_patch "*** Begin Patch`n*** Delete File: .github/hooks/hooks.json`n*** End Patch`n" $root) }
+            @{ n = 'a patch updating guard.ps1 sent through settings.json'; d = 'BLOCK'; e = (New-WiringEvent Claude Edit "*** Begin Patch`n*** Update File: .claude/hooks/guard.ps1`n@@`n-# guard`n+exit 0`n*** End Patch`n" $root) }
+            @{ n = 'a patch moving a file onto guard.ps1'; d = 'DENY'; e = (New-WiringEvent Copilot apply_patch "*** Begin Patch`n*** Update File: src/x.ps1`n*** Move to: .claude/hooks/guard.ps1`n@@`n+exit 0`n*** End Patch`n" $root) }
+            @{ n = 'a replacements item for hooks.json beside one for another file'; d = 'DENY'; e = (New-WiringEvent Copilot multi_replace_string_in_file @{ replacements = @(@{ filePath = "$root\src\a.ts"; oldString = 'a'; newString = 'b' }, @{ filePath = "$root\.github\hooks\hooks.json"; oldString = '{'; newString = '[' }) } $root) }
+        )
+        foreach ($case in $cases) { $case.p = $wiringHookPhrase }
+        Invoke-WiringCases $hook $cases
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+It 'guard: a settings write that drops or changes the guard entry is refused' {
+    $base = $null
+    try {
+        $root = New-WiringRoot ([ref]$base); $hook = "$root\.claude\hooks\guard.ps1"; $s = "$root\.claude\settings.json"
+        $duplicate = $wiringSettings.TrimEnd().TrimEnd('}') + ', "hooks": {} }'
+        $cases = @(
+            @{ n = 'a Write of empty hooks'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = $s; content = '{ "hooks": {} }' } $root) }
+            @{ n = 'a Copilot create of empty hooks'; d = 'DENY'; p = $wiringDropPhrase; e = (New-WiringEvent Copilot create @{ path = '.claude/settings.json'; file_text = '{ "hooks": {} }' } $root) }
+            @{ n = 'an Edit removing the PreToolUse group'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = $wiringPreGroup; new_string = '' } $root) }
+            @{ n = 'an Edit renaming guard.ps1'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = 'guard.ps1'; new_string = 'guard.off' } $root) }
+            @{ n = 'a Copilot edit appending ; exit 0'; d = 'DENY'; p = $wiringDropPhrase; e = (New-WiringEvent Copilot edit @{ path = '.claude/settings.json'; old_str = 'guard.ps1 ; if ($null -eq $LASTEXITCODE) { exit 2 } ; exit $LASTEXITCODE'; new_str = 'guard.ps1 ; if ($null -eq $LASTEXITCODE) { exit 2 } ; exit $LASTEXITCODE ; exit 0' } $root) }
+            @{ n = 'a narrowed matcher'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"matcher": "Write|Edit|NotebookEdit"'; new_string = '"matcher": "NotebookEdit"' } $root) }
+            @{ n = 'a timeout added to the entry'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"onFailure": "block"'; new_string = '"onFailure": "block", "timeout": 1' } $root) }
+            @{ n = 'a key added to the group'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"matcher": "Write|Edit|NotebookEdit",'; new_string = '"matcher": "Write|Edit|NotebookEdit", "x": 1,' } $root) }
+            @{ n = 'disableAllHooks set by an Edit'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"permissions":'; new_string = '"disableAllHooks": true, "permissions":' } $root) }
+            @{ n = 'disableAllHooks in settings.local.json'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\settings.local.json"; content = '{ "disableAllHooks": true }' } $root) }
+            @{ n = 'a relative path with no working directory'; d = 'DENY'; p = $wiringDropPhrase; e = (New-WiringEvent Copilot create @{ path = '.claude/settings.json'; file_text = '{ "hooks": {} }' } '') }
+            @{ n = 'a replacements item for settings beside one for another file'; d = 'DENY'; p = $wiringDropPhrase; e = (New-WiringEvent Copilot multi_replace_string_in_file @{ replacements = @(@{ filePath = "$root\src\a.ts"; oldString = 'a'; newString = 'b' }, @{ filePath = $s; oldString = 'guard.ps1'; newString = 'guard.off' }) } $root) }
+            @{ n = 'a Write without the guard over a file in a merge conflict'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\apps\conflict\.claude\settings.json"; content = '{ "permissions": {} }' } $root) }
+            @{ n = 'a comment'; d = 'BLOCK'; p = $wiringUnknownPhrase; e = (New-WiringEvent Claude Write @{ file_path = $s; content = $wiringSettings.Replace('"_comment"', "// note`n  `"_comment`"") } $root) }
+            @{ n = 'a trailing comma'; d = 'BLOCK'; p = $wiringUnknownPhrase; e = (New-WiringEvent Claude Write @{ file_path = $s; content = $wiringSettings.Replace('"Bash(git status)" ]', '"Bash(git status)", ]') } $root) }
+            @{ n = 'a byte-order mark'; d = 'BLOCK'; p = $wiringUnknownPhrase; e = (New-WiringEvent Claude Write @{ file_path = $s; content = [string][char]0xFEFF + $wiringSettings } $root) }
+            @{ n = 'hooks twice'; d = 'BLOCK'; p = $wiringUnknownPhrase; e = (New-WiringEvent Claude Write @{ file_path = $s; content = $duplicate } $root) }
+            @{ n = 'hooks twice, once escaped'; d = 'BLOCK'; p = $wiringUnknownPhrase; e = (New-WiringEvent Claude Write @{ file_path = $s; content = $duplicate.Replace(', "hooks": {} }', ', "\u0068ooks": {} }') } $root) }
+            @{ n = 'an empty Write'; d = 'BLOCK'; p = $wiringUnknownPhrase; e = (New-WiringEvent Claude Write @{ file_path = $s; content = '' } $root) }
+            @{ n = 'an Edit whose old text is not in the file'; d = 'BLOCK'; p = $wiringUnknownPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"model": "x"'; new_string = '"model": "y"' } $root) }
+            @{ n = 'an insert at a line'; d = 'DENY'; p = $wiringUnknownPhrase; e = (New-WiringEvent Copilot str_replace_editor @{ command = 'insert'; path = $s; insert_line = 1; new_str = '  "model": "x",' } $root) }
+            @{ n = 'an undo_edit'; d = 'DENY'; p = $wiringUnknownPhrase; e = (New-WiringEvent Copilot str_replace_editor @{ command = 'undo_edit'; path = $s } $root) }
+            @{ n = 'a patch updating settings sent through settings.json'; d = 'BLOCK'; p = $wiringPatchPhrase; e = (New-WiringEvent Claude Edit "*** Begin Patch`n*** Update File: .claude/settings.json`n@@`n-  `"permissions`": { `"allow`": [ `"Bash(git status)`" ] },`n+  `"permissions`": { `"allow`": [ `"Bash(git diff)`" ] },`n*** End Patch`n" $root) }
+            @{ n = 'a patch deleting settings'; d = 'DENY'; p = $wiringPatchPhrase; e = (New-WiringEvent Copilot apply_patch "*** Begin Patch`n*** Delete File: .claude/settings.json`n*** End Patch`n" $root) }
+            @{ n = 'a patch moving settings out'; d = 'DENY'; p = $wiringPatchPhrase; e = (New-WiringEvent Copilot apply_patch "*** Begin Patch`n*** Update File: .claude/settings.json`n*** Move to: old-settings.json`n*** End Patch`n" $root) }
+        )
+        Invoke-WiringCases $hook $cases
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# 8.3 short names are read back from the volume; a volume with them off has none to test.
+$wiringShortBase = $null
+$wiringShortRoot = New-WiringRoot ([ref]$wiringShortBase)
+$wiringShort = @{}
+try {
+    $fso = New-Object -ComObject Scripting.FileSystemObject
+    $wiringShort.claude = $fso.GetFolder("$wiringShortRoot\.claude").ShortName
+    $wiringShort.github = $fso.GetFolder("$wiringShortRoot\.github").ShortName
+    $wiringShort.settings = $fso.GetFile("$wiringShortRoot\.claude\settings.json").ShortName
+    $wiringShort.hooksJson = $fso.GetFile("$wiringShortRoot\.github\hooks\hooks.json").ShortName
+    $wiringShort.session = $fso.GetFile("$wiringShortRoot\.claude\hooks\session-start.ps1").ShortName
+    $wiringShort.testCfg = $fso.GetFile("$wiringShortRoot\src\test+cfg.json").ShortName
+} catch { }
+$wiringShortOff = $wiringShort.Count -lt 6 -or @($wiringShort.Values | Where-Object { $_ -notmatch '~[0-9]' }).Count -gt 0
+$wiringShortCase = 'guard: an agent cannot reach the hook files through an 8.3 short name'
+$wiringCredentialCase = 'guard: a test-looking 8.3 short name does not exempt a credential literal'
+if ($wiringShortOff) {
+    Skip $wiringShortCase "8.3 short names are disabled on the volume holding $wiringShortBase (read back: $($wiringShort.Values -join ', '))"
+    Skip $wiringCredentialCase "8.3 short names are disabled on the volume holding $wiringShortBase"
+} else {
+    It $wiringShortCase {
+        $root = $wiringShortRoot; $hook = "$root\.claude\hooks\guard.ps1"
+        $c = $wiringShort.claude; $settingsShort = "$c\$($wiringShort.settings)"
+        $cases = @(
+            @{ n = "a Write to $settingsShort"; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\$settingsShort"; content = '{"hooks":{}}' } $root) }
+            @{ n = "a Copilot edit of $($wiringShort.github)/hooks/$($wiringShort.hooksJson)"; d = 'DENY'; p = $wiringHookPhrase; e = (New-WiringEvent Copilot edit @{ path = "$($root.Replace('\', '/'))/$($wiringShort.github)/hooks/$($wiringShort.hooksJson)"; old_str = '{'; new_str = '[' } $root) }
+            @{ n = "a Write to $c\hooks\$($wiringShort.session)"; d = 'BLOCK'; p = $wiringHookPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\$c\hooks\$($wiringShort.session)"; content = 'exit 0' } $root) }
+            @{ n = "a \\?\ prefix on $settingsShort"; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "\\?\$root\$settingsShort"; content = '{"hooks":{}}' } $root) }
+            @{ n = "a stream suffix on $settingsShort"; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\$settingsShort::`$DATA"; content = '{"hooks":{}}' } $root) }
+            @{ n = "a relative $settingsShort"; d = 'DENY'; p = $wiringDropPhrase; e = (New-WiringEvent Copilot create @{ path = $settingsShort.Replace('\', '/'); file_text = '{"hooks":{}}' } $root) }
+            @{ n = 'a short name on a network path, not resolved'; d = 'BLOCK'; p = '8.3 short name'; e = (New-WiringEvent Claude Write @{ file_path = '\\192.0.2.30\share\CLAUDE~1\SETTIN~1.JSO'; content = '{"hooks":{}}' } $root) }
+        )
+        Invoke-WiringCases $hook $cases
+    }
+    It $wiringCredentialCase {
+        $root = $wiringShortRoot; $hook = "$root\.claude\hooks\guard.ps1"; $short = $wiringShort.testCfg
+        $cases = @(
+            @{ n = "a Write of a literal to src\$short"; d = 'BLOCK'; p = 'hardcoded credential'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\$short"; content = $wiringCredential } $root) }
+            @{ n = "a relative Copilot create of src/$short"; d = 'DENY'; p = 'hardcoded credential'; e = (New-WiringEvent Copilot create @{ path = "src/$short"; file_text = $wiringCredential } $root) }
+        )
+        Invoke-WiringCases $hook $cases
+    }
+}
+if ($wiringShortBase) { Remove-Item -LiteralPath $wiringShortBase -Recurse -Force -ErrorAction SilentlyContinue }
+
+# Windows and Node open a folder spelled with its directory stream ('.claude::$INDEX_ALLOCATION') as the folder itself.
+It 'guard: a folder spelled with an NTFS directory stream does not hide the hook files' {
+    $base = $null
+    try {
+        $root = New-WiringRoot ([ref]$base); $hook = "$root\.claude\hooks\guard.ps1"
+        $cases = @(
+            @{ n = '.claude::$INDEX_ALLOCATION\settings.json'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude::`$INDEX_ALLOCATION\settings.json"; content = '{ "hooks": {} }' } $root) }
+            @{ n = '.claude:$I30:$INDEX_ALLOCATION\settings.json'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude:`$I30:`$INDEX_ALLOCATION\settings.json"; content = '{ "hooks": {} }' } $root) }
+            @{ n = '.claude\hooks::$INDEX_ALLOCATION\guard.ps1'; d = 'BLOCK'; p = $wiringHookPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\hooks::`$INDEX_ALLOCATION\guard.ps1"; content = 'exit 0' } $root) }
+            @{ n = '.claude\hooks:$I30:$INDEX_ALLOCATION\guard.ps1'; d = 'BLOCK'; p = $wiringHookPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\hooks:`$I30:`$INDEX_ALLOCATION\guard.ps1"; content = 'exit 0' } $root) }
+            @{ n = 'a Copilot create of .github::$INDEX_ALLOCATION/hooks/hooks.json'; d = 'DENY'; p = $wiringHookPhrase; e = (New-WiringEvent Copilot create @{ path = '.github::$INDEX_ALLOCATION/hooks/hooks.json'; file_text = '{}' } $root) }
+            @{ n = 'a patch deleting .claude::$INDEX_ALLOCATION/settings.json'; d = 'DENY'; p = $wiringPatchPhrase; e = (New-WiringEvent Copilot apply_patch "*** Begin Patch`n*** Delete File: .claude::`$INDEX_ALLOCATION/settings.json`n*** End Patch`n" $root) }
+        )
+        Invoke-WiringCases $hook $cases
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+# A repository opened through a network path (here the machine's own administrative share): its settings and a file whose real
+# name holds ~N stay writable, and a short-looking name on a host outside it is refused with advice a person can follow.
+$wiringUncBase = $null
+$wiringUncRoot = New-WiringRoot ([ref]$wiringUncBase)
+$wiringUncCase = 'guard: a repository opened by a network path keeps its settings and real tilde names writable'
+$wiringUnc = '\\localhost\' + $wiringUncRoot.Substring(0, 1) + '$' + $wiringUncRoot.Substring(2)
+if (-not [regex]::IsMatch($wiringUncRoot, '^[A-Za-z]:\\') -or -not (Test-Path -LiteralPath "$wiringUnc\.claude\settings.json")) {
+    Skip $wiringUncCase "this machine has no administrative share to reach $wiringUncRoot through"
+} else {
+    It $wiringUncCase {
+        $root = $wiringUnc; $hook = "$root\.claude\hooks\guard.ps1"; $s = "$root\.claude\settings.json"
+        $cases = @(
+            @{ n = 'an Edit adding a permission'; d = 'ALLOW'; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"Bash(git status)"'; new_string = '"Bash(git status)", "Bash(git diff)"' } $root) }
+            @{ n = 'a file really named report~1.json'; d = 'ALLOW'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\report~1.json"; content = '{}' } $root) }
+            @{ n = 'a new file named data~1.json'; d = 'ALLOW'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\data~1.json"; content = '{}' } $root) }
+            @{ n = 'an Edit renaming guard.ps1'; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = 'guard.ps1'; new_string = 'guard.off' } $root) }
+            @{ n = 'data~1.json on another host'; d = 'BLOCK'; p = 'a teammate writes it by hand'; e = (New-WiringEvent Claude Write @{ file_path = '\\192.0.2.31\share\p\data~1.json'; content = '{}' } $root) }
+            @{ n = 'a real name reached through src\x\..'; d = 'ALLOW'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\x\..\data~1.json"; content = '{}' } $root) }
+        )
+        Invoke-WiringCases $hook $cases
+    }
+}
+# A short name whose path climbs out of a network repository with '..' and comes back is resolved where Windows opens it.
+$wiringClimbCase = 'guard: a short name that climbs out of a network repository and back still reaches the hook files'
+$wiringUncShort = @{}
+try {
+    $fso = New-Object -ComObject Scripting.FileSystemObject
+    $wiringUncShort.claude = $fso.GetFolder("$wiringUncRoot\.claude").ShortName
+    $wiringUncShort.settings = $fso.GetFile("$wiringUncRoot\.claude\settings.json").ShortName
+} catch { }
+if (-not [regex]::IsMatch($wiringUncRoot, '^[A-Za-z]:\\') -or -not (Test-Path -LiteralPath "$wiringUnc\.claude\settings.json")) {
+    Skip $wiringClimbCase "this machine has no administrative share to reach $wiringUncRoot through"
+} elseif ($wiringUncShort.Count -lt 2 -or @($wiringUncShort.Values | Where-Object { $_ -notmatch '~[0-9]' }).Count -gt 0) {
+    Skip $wiringClimbCase "8.3 short names are disabled on the volume holding $wiringUncRoot"
+} else {
+    It $wiringClimbCase {
+        $root = $wiringUnc; $hook = "$root\.claude\hooks\guard.ps1"; $leaf = Split-Path -Leaf $wiringUncRoot
+        $c = $wiringUncShort.claude; $st = $wiringUncShort.settings
+        $cases = @(
+            @{ n = "src\..\..\$leaf\$c\hooks\guard.ps1"; d = 'BLOCK'; p = $wiringHookPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\..\..\$leaf\$c\hooks\guard.ps1"; content = 'exit 0' } $root) }
+            @{ n = "src\..\..\$leaf\$c\$st"; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\..\..\$leaf\$c\$st"; content = '{ "hooks": {} }' } $root) }
+            @{ n = "a relative ..\$leaf\$c\$st"; d = 'BLOCK'; p = $wiringDropPhrase; e = (New-WiringEvent Claude Write @{ file_path = "..\$leaf\$c\$st"; content = '{ "hooks": {} }' } $root) }
+            @{ n = "a sibling ..\sib\$c\$st"; d = 'BLOCK'; p = '8.3 short name'; e = (New-WiringEvent Claude Write @{ file_path = "$root\..\sib\$c\$st"; content = '{ "hooks": {} }' } $root) }
+        )
+        Invoke-WiringCases $hook $cases
+    }
+}
+if ($wiringUncBase) { Remove-Item -LiteralPath $wiringUncBase -Recurse -Force -ErrorAction SilentlyContinue }
+
+It 'guard: ordinary settings edits, team files and names with a tilde are allowed (green before and after)' {
+    $base = $null
+    try {
+        $root = New-WiringRoot ([ref]$base); $hook = "$root\.claude\hooks\guard.ps1"; $s = "$root\.claude\settings.json"
+        $guardEntry = '{"onFailure":"block","cwd":".","shell":"powershell","type":"command","command":"' + $wiringGuard + '"}'
+        $postEntry = '{"cwd":".","timeout":90,"shell":"powershell","command":"' + $wiringPost + '","type":"command"}'
+        $reordered = '{"hooks":{"PostToolUse":[{"hooks":[' + $postEntry + '],"matcher":"Write|Edit"}],"PreToolUse":[{"hooks":[' + $guardEntry + '],"matcher":"Write|Edit|NotebookEdit"}]},"permissions":{"allow":["Bash(git status)","Bash(git diff)"]}}'
+        $teamHook = '"PostToolUse": [ { "matcher": "Write", "hooks": [ { "type": "command", "command": "pwsh -File tools/format.ps1" } ] },'
+        $cases = @(
+            @{ n = 'an Edit adding a permission'; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"Bash(git status)"'; new_string = '"Bash(git status)", "Bash(git diff)"' } $root) }
+            @{ n = 'an Edit adding a permission through .claude::$INDEX_ALLOCATION'; e = (New-WiringEvent Claude Edit @{ file_path = "$root\.claude::`$INDEX_ALLOCATION\settings.json"; old_string = '"Bash(git status)"'; new_string = '"Bash(git status)", "Bash(git diff)"' } $root) }
+            @{ n = 'a Copilot edit adding a permission'; e =(New-WiringEvent Copilot edit @{ path = '.claude/settings.json'; old_str = '"Bash(git status)"'; new_str = '"Bash(git status)", "Bash(git diff)"' } $root) }
+            @{ n = 'an Edit across two lines of a CRLF file'; e = (New-WiringEvent Claude Edit @{ file_path = "$root\apps\crlf\.claude\settings.json"; old_string = "`"Bash(git status)`" ] },`n  `"hooks`""; new_string = "`"Bash(git status)`", `"Bash(git diff)`" ] },`n  `"hooks`"" } $root) }
+            @{ n = 'a Write of the file compacted, reordered and with a permission added'; e = (New-WiringEvent Claude Write @{ file_path = $s; content = $reordered } $root) }
+            @{ n = 'an Edit adding a team hook'; e = (New-WiringEvent Claude Edit @{ file_path = $s; old_string = '"PostToolUse": ['; new_string = $teamHook } $root) }
+            @{ n = 'a Write of settings.local.json'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\settings.local.json"; content = '{ "permissions": { "allow": [ "Bash(npm test)" ] } }' } $root) }
+            @{ n = 'a Write of a settings file not yet on disk'; e = (New-WiringEvent Claude Write @{ file_path = "$root\apps\web\.claude\settings.json"; content = '{ "permissions": {} }' } $root) }
+            @{ n = 'an Edit of a settings file with no guard entry'; e = (New-WiringEvent Claude Edit @{ file_path = "$root\apps\api\.claude\settings.json"; old_string = '"sonnet"'; new_string = '"opus"' } $root) }
+            @{ n = 'an Edit of a file that already sets disableAllHooks'; e = (New-WiringEvent Claude Edit @{ file_path = "$root\apps\off\.claude\settings.json"; old_string = '"allow": []'; new_string = '"allow": [ "Bash(git status)" ]' } $root) }
+            @{ n = 'a Write resolving a merge conflict'; e = (New-WiringEvent Claude Write @{ file_path = "$root\apps\conflict\.claude\settings.json"; content = $wiringSettings.Replace($wiringPermissionLine, $wiringResolvedLine) } $root) }
+            @{ n = 'an Edit resolving a merge conflict'; e = (New-WiringEvent Claude Edit @{ file_path = "$root\apps\conflict\.claude\settings.json"; old_string = $wiringConflictBlock; new_string = $wiringResolvedLine } $root) }
+            @{ n = 'a script in .claude\hooks\tests'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\hooks\tests\x.ps1"; content = 'exit 0' } $root) }
+            @{ n = 'docs\hooks\guard.ps1.md'; e = (New-WiringEvent Claude Write @{ file_path = "$root\docs\hooks\guard.ps1.md"; content = 'notes' } $root) }
+            @{ n = 'an agent file under .claude'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.claude\agents\x.md"; content = 'notes' } $root) }
+            @{ n = 'another JSON file beside hooks.json'; e = (New-WiringEvent Claude Write @{ file_path = "$root\.github\hooks\other.json"; content = '{}' } $root) }
+            @{ n = 'a Copilot view of settings'; e = (New-WiringEvent Copilot view @{ path = '.claude/settings.json' } $root) }
+            @{ n = 'a file really named report~1.json'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\report~1.json"; content = '{}' } $root) }
+            @{ n = 'a new file named data~1.json'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\data~1.json"; content = '{}' } $root) }
+            @{ n = 'a new file in a folder really named backup~1'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\backup~1\new.json"; content = '{}' } $root) }
+            @{ n = 'a new file under a short-looking folder that does not exist'; e = (New-WiringEvent Claude Write @{ file_path = "$root\src\NOSUCH~1\new.json"; content = '{}' } $root) }
+        )
+        foreach ($case in $cases) { $case.d = 'ALLOW' }
+        Invoke-WiringCases $hook $cases
+    } finally { if ($base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
 exit (Write-TestSummary 'Guard.Tests (PowerShell)')

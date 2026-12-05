@@ -1,5 +1,14 @@
-﻿# Developer-machine enforcement diagnostic. Windows PowerShell 5.1 compatible.
+﻿# Developer-machine enforcement diagnostic. PowerShell 7 only: Windows PowerShell 5.1 parses a whole script before it runs
+# any of it, so this file must stay parseable by 5.1 for the version check below to refuse there with its one line (no ??,
+# ?:, && or || chains, or other PowerShell 7-only syntax anywhere in it).
+# -HostVersions also starts 'claude --version' and 'copilot --version' for the last line; by default the doctor starts no other program.
+param([switch]$HostVersions)
 $ErrorActionPreference = 'SilentlyContinue'
+# First. The line names no path, so nothing in it can be pasted back as a command; exit 2 is "could not examine".
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    [Console]::Error.WriteLine('This release needs PowerShell 7. Install it (winget install --id Microsoft.PowerShell) and run the same command with pwsh in place of powershell.exe.')
+    exit 2
+}
 $root = Split-Path -Parent $PSScriptRoot
 $script:missing = 0
 $script:missingRows = 0
@@ -20,6 +29,56 @@ function RowU($Name, $Detail) {
     Row CANT-VERIFY $Name $Detail
 }
 function Has($Name) { [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
+# The report line carries versions only. Every value is checked against this pattern, because the stamp is team-writable
+# and a path, a name or a sentence in it must not reach a line that is pasted into a report.
+function Get-SafeVersion($Value) {
+    if ($Value -is [string] -and $Value -cmatch '^[0-9A-Za-z.+_-]{1,40}$') { return $Value }
+    return 'unknown'
+}
+# Only under -HostVersions: starts the tool with --version (5 second limit, killed on timeout, its updater switched off in
+# the child) and keeps the first x.y.z it prints.
+function Get-ToolVersion([string]$Name) {
+    $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $command) { if (Has $Name) { return 'found, version not readable' }; return 'not found' }
+    $text = ''
+    $process = $null
+    try {
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $command.Source
+        $info.Arguments = '--version'
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.Environment['DISABLE_AUTOUPDATER'] = '1'
+        $process = [System.Diagnostics.Process]::Start($info)
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if ($process.WaitForExit(5000)) {
+            if ($stdout.Wait(2000)) { $text = [string]$stdout.Result }
+        } else {
+            try { $process.Kill($true) } catch { }
+        }
+    } catch { } finally { if ($process) { $process.Dispose() } }
+    $match = [regex]::Match($text, '\d+\.\d+\.\d+[0-9A-Za-z.+_-]*')
+    if ($match.Success -and $match.Value -cmatch '^[0-9A-Za-z.+_-]{1,40}$') { return $match.Value }
+    return 'found, version not readable'
+}
+# PowerShell 7 puts its own folder first on PATH when it starts, so this doctor would always find pwsh there. A hook
+# interpreter is looked up on the PATH the doctor was given: that first folder aside, unless PATH names it again.
+$script:givenPath = @(([string]$env:PATH) -split ';' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+if ($script:givenPath.Count -gt 0 -and $script:givenPath[0].TrimEnd('\') -ieq ([string]$PSHOME).TrimEnd('\')) { $script:givenPath = @($script:givenPath | Select-Object -Skip 1) }
+function Test-OnGivenPath([string]$Name) {
+    $extensions = @(([string]$env:PATHEXT) -split ';' | Where-Object { $_ })
+    if ($extensions.Count -eq 0) { $extensions = @('.COM', '.EXE', '.BAT', '.CMD') }
+    $candidates = if ([IO.Path]::HasExtension($Name)) { @($Name) } else { @($extensions | ForEach-Object { $Name + $_ }) }
+    foreach ($directory in $script:givenPath) {
+        foreach ($candidate in $candidates) {
+            try { if ([IO.File]::Exists([IO.Path]::Combine($directory, $candidate))) { return $true } } catch { }
+        }
+    }
+    return $false
+}
 # Keep every doctor JSON decision on the strict jq/Python grammar. ConvertFrom-Json alone accepts
 # JavaScript extensions under PowerShell 5.1/7 (comments, single quotes, unquoted keys, trailing
 # commas, NaN/Infinity, and leading-zero numbers).
@@ -263,6 +322,11 @@ function Finish {
     Write-Output ("Script-verifiable checks: {0} ok / {1} missing." -f $script:ok, $script:missingRows)
     Write-Output 'Enforcement is only FULL if the canaries above also pass; a script cannot see inside your agent.'
     if ($script:unexamined -gt 0) { Write-Output ("Could not examine: {0} script-verifiable check(s) above are [CANT-VERIFY] because this doctor could not inspect them (exit 2 unless something is MISSING)." -f $script:unexamined) }
+    # One paste-able line, versions only: no path, repository, user or machine name. Finish also runs on the early exits, so the stamp may be absent or unreadable.
+    if ($stamp -is [System.Management.Automation.PSCustomObject]) { $frameworkText = 'framework {0} ({1})' -f (Get-SafeVersion (Get-ExactJsonPropertyValue $stamp 'version')), (Get-SafeVersion (Get-ExactJsonPropertyValue $stamp 'template')) } else { $frameworkText = 'framework unknown' }
+    if ($HostVersions) { $claudeText = if ($script:claudeVersionRead) { $script:claudeVersionRead } else { Get-ToolVersion 'claude' }; $copilotText = Get-ToolVersion 'copilot' } else { $claudeText = 'not read (run with -HostVersions)'; $copilotText = $claudeText }
+    if ($env:TERM_PROGRAM -ceq 'vscode') { $codeText = Get-SafeVersion $env:TERM_PROGRAM_VERSION } else { $codeText = 'not readable' }
+    Write-Output ("Report line: {0}, PowerShell {1}, Claude Code {2}, Copilot CLI {3}, VS Code {4}" -f $frameworkText, (Get-SafeVersion ([string]$PSVersionTable.PSVersion)), $claudeText, $copilotText, $codeText)
     if ($script:missing) { exit 1 }
     if ($script:unexamined -gt 0) { exit 2 }
     exit 0
@@ -309,7 +373,19 @@ $claudeReadFailed = $false
 if (Test-Path -LiteralPath $claudePath) {
     try { $claudeContent = Get-Content -Raw -LiteralPath $claudePath -ErrorAction Stop } catch { $claudeReadFailed = $true }
 }
-if ((Test-Path -LiteralPath $carrierPath) -and $claudeReadFailed) {
+# Claude Code reaches AGENTS.md and the carrier either through CLAUDE.md (the stub) or through .claude/rules/framework.md (the bridge).
+# Lines are compared after dropping a final CR, so a CRLF checkout of the bridge counts.
+$bridgeOk = $false
+$bridgePath = Join-Path $root '.claude/rules/framework.md'
+if (Test-Path -LiteralPath $bridgePath -PathType Leaf) {
+    try {
+        $bridgeLines = @((Get-Content -Raw -LiteralPath $bridgePath -ErrorAction Stop) -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+        $bridgeOk = ($bridgeLines -ccontains '@../../AGENTS.md') -and ($bridgeLines -ccontains ('@../../' + $importLine.Substring(1)))
+    } catch { $bridgeOk = $false }
+}
+if ((Test-Path -LiteralPath $carrierPath) -and $bridgeOk) {
+    Row OK 'Framework rules delivery' '.claude/rules/framework.md imports AGENTS.md and the current framework rules carrier.'
+} elseif ((Test-Path -LiteralPath $carrierPath) -and $claudeReadFailed) {
     RowU 'Framework rules delivery' 'PowerShell could not inspect CLAUDE.md; this is a host/resource problem, not evidence that the framework rules import is absent.'
 } elseif ((Test-Path -LiteralPath $carrierPath) -and $claudeContent -and $claudeContent.Contains($importLine)) {
     Row OK 'Framework rules delivery' 'CLAUDE.md imports the current framework rules carrier.'
@@ -319,12 +395,33 @@ if ((Test-Path -LiteralPath $carrierPath) -and $claudeReadFailed) {
     Row MISSING 'Framework rules delivery' 'the framework rules carrier is absent. Fix: re-run the framework installer.'
 }
 
+# Claude Code 2.1.332 is the oldest version the bridge layout was measured on. Shown only when claude is on PATH and older,
+# whatever the bootstrap state, and never a failure: PENDING does not change the exit. Like the report line, only under -HostVersions,
+# because by default the doctor starts no other program.
+if ($HostVersions -and (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
+    $claudeVersion = Get-ToolVersion 'claude'
+    $script:claudeVersionRead = $claudeVersion
+    if ($claudeVersion -cmatch '^(\d+\.\d+\.\d+)' -and [version]$Matches[1] -lt [version]'2.1.332') {
+        Row PENDING 'Claude Code version' ("claude --version reports {0}; the oldest supported version is 2.1.332. Fix: update Claude Code." -f $claudeVersion)
+    }
+}
+
+# AGENTS.md is the one instruction file and no CLAUDE.md ships. One a team kept (the update strips the framework's own import
+# lines from it and names it) or a .claude/CLAUDE.md is read beside AGENTS.md: PENDING until the team moves what it keeps and deletes it.
+# Not behind the pending-bootstrap gate below, so a repository still being set up shows it too; PENDING never changes the exit.
+$leftoverClaude = @(@('CLAUDE.md', '.claude/CLAUDE.md') | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
+if ($leftoverClaude.Count -eq 0) {
+    Row OK 'Leftover Claude instruction files' 'none; AGENTS.md is the one instruction file.'
+} else {
+    Row PENDING 'Leftover Claude instruction files' ('{0} still present and read beside AGENTS.md. Fix: move what your team keeps into AGENTS.md, then delete it (docs/upgrade-checklist.md, section "A CLAUDE.md your team edited").' -f ($leftoverClaude -join ' and '))
+}
+
 $frameworkHeadings = @('Verification Rules', 'Leanness', 'SOLID', 'Agentic Workflow')
-if (-not (Test-Path -LiteralPath $claudePath -PathType Leaf)) {
-    Row MISSING 'Protected-file sync' 'CLAUDE.md is absent; protected-file migration state cannot be inspected.'
+if (-not (Test-Path -LiteralPath $claudePath -PathType Leaf) -and -not ($bridgeOk -and (Test-Path -LiteralPath $carrierPath -PathType Leaf))) {
+    Row MISSING 'Protected-file sync' 'AGENTS.md is not delivered to Claude Code (no CLAUDE.md, and no .claude/rules/framework.md importing it); protected-file migration state cannot be inspected.'
 } elseif ($claudeReadFailed) {
     RowU 'Protected-file sync' 'PowerShell could not inspect CLAUDE.md; this is a host/resource problem, so protected-file migration state cannot be verified.'
-} elseif (-not ((Test-Path -LiteralPath $carrierPath -PathType Leaf) -and $claudeContent -and $claudeContent.Contains($importLine))) {
+} elseif (-not ((Test-Path -LiteralPath $carrierPath -PathType Leaf) -and ($bridgeOk -or ($claudeContent -and $claudeContent.Contains($importLine))))) {
     # $claudeContent is null for an EMPTY or unreadable CLAUDE.md (Get-Content -Raw returns null, not '').
     # Without the null guard this row threw and vanished from the report entirely -- an inert
     # diagnostic reading as a clean run instead of reporting the protected sync as deferred.
@@ -390,13 +487,30 @@ if ($settingsExists) {
                 else { Walk $p.Value }
             }
         }
-        Walk $settings
+        # Only commands under "hooks" are hook registrations; a statusLine or other setting can run a command too.
+        Walk (Get-ExactJsonPropertyValue $settings 'hooks')
         } catch { $settingsInvalid = $true; $commands = @() }
     }
 }
+# Claude Code runs no hook at all while disableAllHooks is true in either repository settings file.
+$hooksDisabledIn = @()
+if (-not $settingsReadFailed -and -not $settingsInvalid) {
+    $disableAll = Get-ExactJsonPropertyValue $settings 'disableAllHooks'
+    if ($disableAll -is [bool] -and $disableAll) { $hooksDisabledIn += '.claude/settings.json' }
+}
+$localSettingsUnread = $false
+$localSettingsPath = Join-Path $root '.claude/settings.local.json'
+if (Test-Path -LiteralPath $localSettingsPath) {
+    try {
+        $disableAll = Get-ExactJsonPropertyValue (ConvertFrom-StrictJson (Get-Content -Raw -LiteralPath $localSettingsPath -ErrorAction Stop)) 'disableAllHooks'
+        if ($disableAll -is [bool] -and $disableAll) { $hooksDisabledIn += '.claude/settings.local.json' }
+    } catch { $localSettingsUnread = $true }
+}
 $shells = @($commands | ForEach-Object {
-    if ($_ -match '^\s*"([^"]+)"') { $matches[1] }
-    elseif ($_ -match '^\s*([^\s]+)') { $matches[1] }
+    # A registered command may open with the session-root prefix; the interpreter is the token after it.
+    $body = $_ -replace '^\s*if \(\$env:CLAUDE_PROJECT_DIR\) \{[^}]*\}\s*;\s*', ''
+    if ($body -match '^\s*"([^"]+)"') { $matches[1] }
+    elseif ($body -match '^\s*([^\s]+)') { $matches[1] }
 } | Select-Object -Unique)
 if ($settingsReadFailed) {
     RowU 'Wired hook shell' '.claude/settings.json exists but could not be read; the wired interpreter is unknown. Fix read access and rerun the doctor.'
@@ -405,15 +519,19 @@ if ($settingsReadFailed) {
 } else {
     $missingShells = @()
     $bareShells = @()
+    $unresolvedShells = @()
     $existingShells = @()
     foreach ($shell in $shells) {
         if ($shell -match '^(?:[A-Za-z]:[\\/]|/)') {
             if (Test-Path -LiteralPath $shell -PathType Leaf) { $existingShells += $shell }
             else { $missingShells += $shell }
-        } else { $bareShells += $shell }
+        } elseif (Test-OnGivenPath $shell) { $bareShells += $shell }
+        else { $unresolvedShells += $shell }
     }
     if ($missingShells.Count) {
         Row MISSING 'Wired hook shell' ("the configured machine-specific interpreter path is absent on this machine: {0}. Fix: re-run the installer to restore portable bare-name wiring." -f ($missingShells -join ','))
+    } elseif ($unresolvedShells.Count) {
+        Row MISSING 'Wired hook shell' ("the hook interpreter {0} is not on PATH, so no Claude Code hook starts and the write guard refuses every write. Fix: install PowerShell 7 (winget install --id Microsoft.PowerShell), which puts pwsh on PATH, then open a new terminal and rerun the doctor." -f ($unresolvedShells -join ','))
     } elseif ($bareShells.Count) {
         Row CANT-VERIFY 'Wired hook shell' ("hooks use the portable bare interpreter name {0}; this doctor cannot observe the agent host's PATH. Use Hook liveness and the host canaries below." -f ($bareShells -join ','))
     } else { Row OK 'Wired hook shell' ("wired interpreter paths exist on this machine: {0}." -f ($existingShells -join ',')) }
@@ -432,9 +550,9 @@ $copilotLivenessPath = Join-Path $root '.claude/.state/last-session-start-copilo
 try { $copilotLiveness = Get-Content -Raw -LiteralPath $copilotLivenessPath -ErrorAction Stop } catch { $copilotLiveness = $null }
 $copilotLastRun = if ($copilotLiveness) { ($copilotLiveness -split "`n")[0].Trim() } else { '' }
 if ($copilotLastRun) {
-    Row OK 'Copilot hook liveness' ("Copilot ran this repo's hooks most recently at '{0}'. A past run does not mean they run now: VS Code 1.144.1's Copilot harness runs none in a folder VS Code trusts (microsoft/vscode#345931); see docs/enforcement-surfaces.md." -f $copilotLastRun)
+    Row OK 'Copilot hook liveness' ("Copilot ran this repo's hooks most recently at '{0}'. A past run does not mean they run now: VS Code 1.144.1's Copilot harness ran none in a folder VS Code trusts (microsoft/vscode#345931), while 1.146.0's ran them there, so run the write-guard canary below after each VS Code update; see docs/enforcement-surfaces.md." -f $copilotLastRun)
 } else {
-    Row CANT-VERIFY 'Copilot hook liveness' "Copilot has not recorded a run of this repo's hooks here. If you have used Copilot in this folder, its hooks are not running: VS Code 1.144.1's Copilot harness runs none in a folder VS Code trusts (microsoft/vscode#345931), and Copilot CLI runs them only in a folder it trusts. Until then, only the framework's instructions apply; see docs/enforcement-surfaces.md."
+    Row CANT-VERIFY 'Copilot hook liveness' "Copilot has not recorded a run of this repo's hooks here. If you have used Copilot in this folder, its hooks are not running: Copilot CLI runs them only in a folder it trusts, and VS Code 1.144.1's Copilot harness ran none in a folder VS Code trusts (microsoft/vscode#345931), while 1.146.0's ran them there, so update an older VS Code. Until they run, only the framework's instructions apply; see docs/enforcement-surfaces.md."
 }
 
 $legacyHookRetirement = Get-LegacyHookDoctorResult
@@ -485,18 +603,40 @@ if ($copilotInvalid) {
     Row MISSING 'Hook files' 'registration points at a missing file; hooks are silently dead. Fix: re-run the installer. Missing: <no registrations>'
 } else { Row OK 'Hook files' ("{0} registered files are present." -f $hookPaths.Count) }
 
+# A Bash registration is retired only if a framework release shipped it: the Bash commands of install.ps1's
+# SjEverShippedCommands, which FrameworkDoctor.Tests.ps1 pins this list to. An update carries a team's own hook entries,
+# and a Bash one of those is not the framework's. The first word is compared by its name, so a shipped command pointed at
+# a bash.exe by path, which still runs the retired script, is the framework's too.
+$retiredBashCommands = New-Object 'System.Collections.Generic.HashSet[string]' ([string[]]@(
+    'bash -c ''FILE="$CLAUDE_FILE_PATH"; if [[ "$FILE" == *.cs ]] && [[ "$FILE" != *.spec.cs ]] && [[ "$FILE" != *Test*.cs ]]; then PROJ=$(find . -name "*.csproj" -path "$(dirname "$FILE")/*" | head -1); if [ -n "$PROJ" ]; then dotnet build "$PROJ" --no-restore --verbosity quiet 2>&1 | tail -20; else dotnet build --no-restore --verbosity quiet 2>&1 | tail -20; fi; fi''',
+    'bash -c ''FILE="$CLAUDE_FILE_PATH"; if [[ "$FILE" == *Test*.cs ]] || [[ "$FILE" == *Tests*.cs ]]; then PROJ=$(find . -name "*.csproj" -path "$(dirname "$FILE")/*" | head -1); if [ -n "$PROJ" ]; then dotnet test "$PROJ" --no-build --verbosity quiet 2>&1 | tail -20; fi; fi''',
+    'bash -c ''if [[ "$CLAUDE_FILE_PATH" == *.cs ]]; then dotnet build --no-restore --verbosity quiet 2>&1 | tail -20; fi''',
+    'bash -c ''if [[ "$CLAUDE_FILE_PATH" == *.cs ]]; then dotnet build --verbosity quiet 2>&1 | tail -20; fi''',
+    'bash -c ''if [[ "$CLAUDE_FILE_PATH" == *.ts && "$CLAUDE_FILE_PATH" == */src/* ]]; then npx tsc --noEmit --incremental --tsBuildInfoFile .claude-tsbuildinfo 2>&1 | tail -20; fi''',
+    'bash -c ''if [[ "$CLAUDE_FILE_PATH" == *.ts ]]; then npx tsc --noEmit 2>&1 | tail -20; fi''',
+    'bash .claude/hooks/audit-trail.sh',
+    'bash .claude/hooks/boy-scout-check.sh',
+    'bash .claude/hooks/guard.sh',
+    'bash .claude/hooks/post-write.sh',
+    'bash .claude/hooks/route-prompt.sh',
+    'bash .claude/hooks/session-start.sh'
+), [StringComparer]::Ordinal)
 $retiredBashRegistration = @($commands | Where-Object {
-    $_ -match '(?i)(?:^|[\s"''])bash(?:\.exe)?(?=$|[\s"''])|\.sh(?=$|[\s"''])'
+    $retiredBashCommands.Contains(($_ -replace '(?i)^(?:"(?:[^"]*[\\/])?bash(?:\.exe)?"|(?:[^\s"]*[\\/])?bash(?:\.exe)?)(?=\s)', 'bash'))
 }).Count -gt 0
 if (-not $retiredBashRegistration -and $copilotValid) {
     $retiredBashRegistration = $rawCopilot -match '(?i)"bash"\s*:|\.sh(?:\s|"|$)'
 }
-if ($copilotInvalid) {
+if ($hooksDisabledIn.Count) {
+    Row MISSING 'Hook registration topology' ('"disableAllHooks": true is set in {0}, so Claude Code runs no hook while it is set: none of the framework''s hooks, the write guard included, runs in Claude Code. Fix: remove the key and rerun the doctor.' -f ($hooksDisabledIn -join ' and '))
+} elseif ($copilotInvalid) {
     Row MISSING 'Hook registration topology' '.github/hooks/hooks.json is malformed, so the supported PowerShell registration set cannot be verified. Fix: re-run the installer or correct the file.'
 } elseif ($settingsReadFailed -or $copilotReadFailed) {
     RowU 'Hook registration topology' 'hook registrations could not be completely read, so PowerShell-only registration cannot be verified. Fix read access and rerun the doctor.'
 } elseif ($retiredBashRegistration) {
     Row MISSING 'Hook registration topology' 'a retired Bash hook registration remains. Preserve consumer-owned configuration, replace the obsolete entry with the supported PowerShell registration, and rerun the doctor.'
+} elseif ($localSettingsUnread) {
+    RowU 'Hook registration topology' '.claude/settings.local.json could not be read as strict JSON, so whether it sets "disableAllHooks", which stops Claude Code running any hook, is unknown. Fix the file or its read access and rerun the doctor.'
 } else { Row OK 'Hook registration topology' 'registered framework hooks use the supported PowerShell surface.' }
 
 if ($pending) { Row PENDING 'Stack toolchain' 'not checked until /bootstrap or /adopt completes.' }
@@ -571,7 +711,7 @@ if ($copilotValid) {
     # hooks.json invokes pwsh by name, with no Windows PowerShell fallback. Without it the matcher-less
     # preToolUse guard errors and Copilot denies every tool call ("hook errored"), observed on Copilot CLI 1.0.89.
     $copilotNeedsPwsh = [regex]::IsMatch($rawCopilot, '"powershell"\s*:\s*"\s*pwsh(?:\.exe)?\s')
-    if ($copilotNeedsPwsh -and -not (Has pwsh)) {
+    if ($copilotNeedsPwsh -and -not (Test-OnGivenPath 'pwsh')) {
         if (Has copilot) { Row MISSING 'Copilot surface' 'hooks.json is valid and Copilot CLI is available in this doctor process environment, but PowerShell 7 (pwsh) is not: every hooks.json command runs pwsh, so Copilot refuses every tool call ("Denied by preToolUse hook ... (hook errored)"). Fix: install PowerShell 7.' }
         else { Row CANT-VERIFY 'Copilot surface' 'hooks.json is valid; Copilot CLI and PowerShell 7 (pwsh) are absent from this doctor process environment. Every hooks.json command runs pwsh, so Copilot in VS Code or the CLI would refuse every tool call on this machine: install PowerShell 7 before using Copilot here. Claude-only teams need no action.' }
     }
@@ -596,9 +736,7 @@ else {
         # lets the gap persist.
         $hostExe = $null
         try { $hostExe = (Get-Process -Id $PID).Path } catch { $hostExe = $null }
-        if ([string]::IsNullOrEmpty($hostExe)) {
-            $hostExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
-        }
+        if ([string]::IsNullOrEmpty($hostExe)) { $hostExe = 'pwsh' }
         $checkRan = $true
         $checkStatus = $null
         try {

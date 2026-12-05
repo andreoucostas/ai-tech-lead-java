@@ -1,5 +1,5 @@
 ---
-description: "Tech-lead quality gate on one frozen review bundle: dispatches applicable read-only auditors, derives and runs repository-evidenced verification, applies senior judgement, and returns APPROVE or REQUEST CHANGES. Invoke when completed work needs the full gate, not for a quick inline question."
+description: "Tech-lead quality gate on one frozen review bundle: dispatches applicable auditors, which read and search and are told to change nothing, derives and runs repository-evidenced verification, applies senior judgement, and returns APPROVE or REQUEST CHANGES. Invoke when completed work needs the full gate, not for a quick inline question."
 argument-hint: "[files (uncommitted filter) | whole-files: files | A..B | A...B; empty = uncommitted changes]"
 ---
 
@@ -52,7 +52,9 @@ read-only, but it cannot replace or enlarge the frozen subject bytes.
 
 When the host supports concurrent `Task` dispatch, spawn the applicable auditors in one message;
 otherwise invoke every applicable participant sequentially against the same bundle. A missing
-parallel capability is not a reason to omit a reviewer.
+parallel capability is not a reason to omit a reviewer. Your report needs every reviewer's findings,
+so where the dispatch tool offers `run_in_background`, pass `false` on every reviewer call: calls in
+one message still run together and return before Step 2.
 
 **Reviewer model.** When this session runs a Claude model other than Haiku (Opus or Sonnet, say),
 pass Haiku as the model of each `convention-check`, `debt-radar` and `bloat-radar` call: `haiku` in
@@ -70,7 +72,7 @@ and refuses a Claude Code alias. This saves cost only: Step 3 weighs every findi
 - `security-auditor` — dispatch only when the frozen selection makes its repository-evidenced
   security review applicable; give it the same bundle and retain its restricted finding rules.
 
-Wait for every dispatched participant to return structured output. Use those findings as the spine of the review — do not redo the scans yourself.
+Wait for every dispatched participant to return structured output. Use those findings as the spine of the review — do not redo the scans yourself. A participant that errors or never returns is **missing**: name it in the verdict line, do not redo its scan, and do not APPROVE a change its scope covers without saying that coverage is missing.
 
 ### Step 2 — Verify applicable evidence-backed checks yourself
 Derive exact **build**, **test**, **format**, **lint**, **migration/deploy**, and **data-validation** commands from `AGENTS.md`, committed CI, scripts, manifests, and configuration. Run only commands supported by that evidence for the reviewed area; a Java profile establishes only profile applicability, so use any command, project, configuration, runner, or flags only when that exact full form is explicitly recorded in the evidence. Do not trust that the code being reviewed already passes. Record unavailable verification categories as **not available** and applicable-command failures as high-severity issues.
@@ -108,6 +110,14 @@ or any content differs, report `CANNOT EXAMINE` and stop rather than approving a
 only the two private bundles and private path-list file after review; never delete a caller-supplied
 bundle.
 
+Then merge every reviewer's findings and your own into one Issues table. Rows on the same `file:line`
+become one row that names every reviewer who raised it and keeps the highest severity. Map each
+reviewer's own scale onto one: `critical` and `high` become `blocker`, `medium` becomes `should-fix`,
+`low` becomes `note`. Any `blocker` means REQUEST CHANGES. Read `SECURITY_FINDINGS.md` when it exists: an `Open` row rated critical or high whose affected area this change adds or edits is a `blocker` too, whether or not a reviewer raised it; name its ID. `debt-radar`'s entries are context, not
+findings on the diff: they go to Architecture Notes, never into the Issues table, and never count as
+blockers. A high `bloat-radar` finding the developer justifies with a documented second consumer or
+planned next change becomes a `note`.
+
 If any required manifest, captured byte, scanner result, or equality comparison cannot be read or
 verified, return `CANNOT EXAMINE` with the reason and no approval/request-changes verdict.
 
@@ -116,11 +126,11 @@ verified, return `CANNOT EXAMINE` with the reason and no approval/request-change
 ```
 ## Review: [scope]
 
-### Verdict: APPROVE | REQUEST CHANGES
+### Verdict: APPROVE | REQUEST CHANGES — <n> blockers; reviewers returned: <names>; missing: <names or none>
 
 ### Issues
-| # | Severity | File:line | Issue | Suggestion |
-|---|----------|-----------|-------|------------|
+| # | Severity (blocker / should-fix / note) | File:line | Raised by | Issue | Suggestion |
+|---|----------|-----------|-----------|-------|------------|
 
 ### Test Quality & Coverage
 - Would-fail-if-broken: <from test-critic — N would catch a regression, N would pass against broken code>
@@ -138,7 +148,7 @@ verified, return `CANNOT EXAMINE` with the reason and no approval/request-change
 Summarise convention-check findings (link IDs to issue rows above).
 
 ### Bloat
-Summarise bloat-radar findings. For each high-severity finding (single-consumer abstraction, shallow wrapper, parallel implementation): does the developer have a documented second consumer or planned next change that justifies it? If not, REQUEST CHANGES to remove or inline.
+Summarise bloat-radar findings. For each high-severity finding (single-consumer abstraction, shallow wrapper, parallel implementation): does the developer have a documented second consumer or planned next change that justifies it? If not, it is a blocker: remove or inline.
 ```
 
 Be direct. Do not praise code for meeting baseline expectations. Only call out what's good if it's genuinely above the bar.

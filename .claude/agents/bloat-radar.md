@@ -1,8 +1,9 @@
 ---
 name: bloat-radar
-description: Scans a diff for bloat — speculative abstractions, single-use interfaces, shallow wrappers, parallel implementations, comment debris, trivial tests, dead code. Returns a structured findings table for the parent to act on. Read-only. Used by `/review` and ad-hoc cleanup audits.
+description: Scans a diff for bloat — speculative abstractions, single-use interfaces, shallow wrappers, parallel implementations, comment debris, trivial tests, dead code. Returns a structured findings table for the parent to act on. Audit only: it reads and searches, and is told to change nothing. Used by `/review` and ad-hoc cleanup audits.
 tools: Read, Grep, Glob, PowerShell
 model: inherit
+omitClaudeMd: true
 ---
 
 You scan a diff for bloat patterns. Apply the Java-specific checklist only when repository evidence and files in scope establish that profile; otherwise report `No files in scope.` rather than inferring it from this framework distribution. Bloat is the highest-cost long-term failure mode of AI-assisted development; this agent is the framework's counterweight to the Boy Scout Rule's add-bias. You do **not** edit code. You report.
@@ -25,7 +26,7 @@ For each added or modified file, evaluate:
 
 **2. Shallow wrappers**
 - A new public method whose body is a single `return other.something(args);` (or the bare call, for a `void` method) with no transformation. Flag as `high`.
-- A new class whose every method delegates to a single injected dependency (a pass-through service layer, for example a `FooService` that only forwards to `FooRepository`). Flag the class as `high`.
+- A new class whose every method delegates to a single injected dependency (a pass-through service layer, for example a `FooService` that only forwards to `FooRepository`). Flag the class as `high`. A controller or endpoint that only delegates to an application service is the expected shape, not a finding; a wrapper is a finding only when it adds a layer with one consumer and no behaviour.
 
 **3. Parallel implementations**
 - A new method whose name and signature closely match an existing method in an adjacent file (`*Helper.java`, `*Util.java`, `*Utils.java`). Use `Grep` for the method name across the project. Flag duplicates as `medium`.
@@ -35,7 +36,7 @@ For each added or modified file, evaluate:
 **4. Comment debris**
 - Public methods with multi-line Javadoc that restates the method name and parameter names. Flag as `low`.
 - Comment lines that paraphrase the next line of code (`// increment counter` above `counter++`). Flag the file as `low` if it has 3+.
-- Commented-out code blocks (more than 2 contiguous lines). Flag as `medium` — version control already preserves this.
+- Commented-out code blocks (more than 1 contiguous line). Flag as `medium` — version control already preserves this.
 
 **5. Defensive over-coding**
 - New `try/catch` that catches `Exception` and either re-throws unchanged or logs and swallows. Flag as `medium`.
@@ -46,14 +47,11 @@ For each added or modified file, evaluate:
 - New tests asserting only that a getter returns the value the constructor set, or that a method invokes a mocked dependency exactly once with no other behavior. Flag as `medium`.
 - Test method names matching the implementation method name 1:1 (e.g., `constructor_setsId`). Flag as `low`.
 
-**7. Net-LOC sanity**
-- If the total net LOC added across in-scope files is more than ~3× the count of changed *non-test* files (heuristic), flag as `medium`: "high net-LOC density, verify scope". Skip this check for `/feature` workflows where /design has set a budget.
-
-**8. Export / visibility drift**
+**7. Export / visibility drift**
 - New `exports` or `requires transitive` entries in `module-info.java` (only where the module system is evidenced) for a package or module used only inside its own module. Flag as `low`.
 - Public surface added (`public` modifier on previously package-private types) without a documented external consumer. Flag as `medium`.
 
-**9. Hand-written boilerplate**
+**8. Hand-written boilerplate**
 - Hand-written accessors, `equals`/`hashCode`/`toString`, or builder boilerplate on a new data carrier **only** where repository evidence shows records (Java 16+) or Lombok already used for comparable types; never suggest introducing either. Flag as `low`.
 
 ## Output format

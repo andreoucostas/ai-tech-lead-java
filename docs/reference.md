@@ -23,6 +23,7 @@ request in plain words is classified and follows the matching workflow.
 | `/test` | The smallest risk-relevant tests, in your existing test patterns. |
 | `/debt` | Finds tech debt that can ride along with current work, and fixes it. |
 | `/review` | Runs the specialist reviewers below on your changes and gives APPROVE or REQUEST CHANGES. |
+| `/address-comments` | Reads every open review comment on a pull request, checks each claim against the code, proposes Fix, Decline, Defer or Ask per claim, waits where one is declined, and reports one line per comment. |
 | `/security-gate` | An OWASP-style review of a change with senior judgement; findings go to `SECURITY_FINDINGS.md` with remediation deadlines. |
 | `/docs-sync` | Reports drift between `AGENTS.md`, the other docs and the code, without changing them. |
 
@@ -72,22 +73,22 @@ each client does with each event.
 
 | Hook | Event | What it does |
 |---|---|---|
-| `session-start.ps1` | session start | Adds the branch, recent commits, a pending `/bootstrap` or `/adopt`, tech debt in recently changed files, open security findings, the wiki index, stale hazard areas and a framework-version reminder. |
+| `session-start.ps1` | session start | Adds the branch, recent commits, a pending `/bootstrap` or `/adopt`, tech debt in recently changed files, open security findings, the wiki index, stale hazard areas and a framework-version reminder. On Copilot it also adds the workflow rules for the session's first prompt, which VS Code does not pass on from `route-prompt.ps1`. |
 | `route-prompt.ps1` | each prompt | Classifies a plain-words request and adds the matching workflow's rules. |
-| `guard.ps1` | before a file write | Blocks an editor or file-tool write that adds a warning suppression, a hardcoded secret or a test-defeat. Writes made by shell commands are not inspected. |
+| `guard.ps1` | before a file write | Blocks an editor or file-tool write that adds a warning suppression, a test-defeat or a credential in a format [enforcement-surfaces.md](enforcement-surfaces.md) lists. Writes made by shell commands are not inspected. |
 | `post-write.ps1` | after a file write | After a `.java`, `pom.xml`, `*.gradle`, `*.gradle.kts` or `gradle/libs.versions.toml` write, compiles main and test sources offline (Maven `test-compile` from the reactor root, or Gradle `testClasses` from the build root, through the committed wrapper when there is one) and shows the agent the errors. Dependencies missing from the local cache are reported as not verified, not as a broken build; with no JDK it does nothing. |
 | `audit-trail.ps1` | after a file write | Appends the branch and path to `.claude/ai-audit.log`, a local, ignored file. It is telemetry, not compliance evidence. |
 | `boy-scout-check.ps1` | end of turn | Lists cleanup candidates in the files changed, as advice. |
 
 ## Scripts
 
-Run from the repository root with `pwsh -NoProfile -File scripts/<name>.ps1`, or with
-`powershell.exe -NoProfile -ExecutionPolicy Bypass -File` where PowerShell 7 is missing.
+Run from the repository root with `pwsh -NoProfile -File scripts/<name>.ps1`. They need PowerShell 7;
+Windows PowerShell 5.1 is not supported.
 
 | Script | Use |
 |---|---|
 | `framework-doctor.ps1` | Once per developer machine: which controls are live here. Exit 1: a check is `MISSING`; exit 2: none is missing but one the script itself could not examine printed `[CANT-VERIFY]`; exit 0: neither. The agent-host canaries it always lists are not counted. |
-| `docs-sync-check.ps1` | The CI guard: `AGENTS.md` populated and within its size budget, `CLAUDE.md` imports it, project skills in `.claude/skills/`, the install complete. Exit 0 pass, 1 fail. See [ci-integration.md](ci-integration.md). |
+| `docs-sync-check.ps1` | The CI guard: `AGENTS.md` populated and within its size budget, `.claude/rules/framework.md` delivering it to Claude Code, project skills in `.claude/skills/`, the install complete. Exit 0 pass, 1 fail. See [ci-integration.md](ci-integration.md). |
 | `template-checks.ps1` | Framework-state checks, including the version stamp against the `AGENTS.md` header. |
 | `metrics.ps1` | A descriptive snapshot of the codebase, as JSON. Not a before-and-after measure. |
 | `review-scope.ps1`, `test-weakening-scan.ps1` | Used by `/review` to fix the bytes under review and report removed assertions. |
@@ -104,20 +105,22 @@ three classes.
 | Class | Meaning |
 |---|---|
 | `framework-owned/overwritten` | Replaced on every update. Do not edit; your changes would be lost. For `.claude/.gitignore`, an update also keeps out of Git each existing file your own lines there ignored, with one line per file below the framework's; put your own rules in the root `.gitignore`. |
-| `consumer-owned/protected` | Yours: created once if absent, never touched again. `CLAUDE.md`, `AGENTS.md`, `TECH_DEBT.md`, `SECURITY_FINDINGS.md`, `LEARNINGS.md`, `FRAMEWORK-CONTEXT.md`, `docs/ARCHITECTURE.md`, `docs/architecture-decisions.md` and `docs/wiki/INDEX.md`. |
+| `consumer-owned/protected` | Yours: created once if absent; an update may remove or rewrite in them only text that is byte for byte what an earlier release shipped there (old framework rule sections, and old `Boy Scout Rule` and `Common Tasks` lines, in `AGENTS.md` or `CLAUDE.md`, and, in `AGENTS.md`, old `Registers` and `Architecture Decisions` lines and old placeholder lines, plus a `Conventions` line that is byte for byte a rule an earlier `/bootstrap` copied there from its release's `docs/defaults.md`; and the old lines at the top of `SECURITY_FINDINGS.md` (with its `Findings` placeholder row), `FRAMEWORK-CONTEXT.md`, `docs/architecture-decisions.md` and `docs/wiki/INDEX.md`, which it rewrites to this release's wording; these old seed lines are rewritten in `AGENTS.md` only, never in `CLAUDE.md`. In a file your team edited, the two lines of `FRAMEWORK-CONTEXT.md` and `docs/architecture-decisions.md` that name `CLAUDE.md` change only once the `Architecture Decisions` section is in `AGENTS.md` and no longer in `CLAUDE.md`: the same update moves it there, or you merged by hand. A file still exactly a released text is not waited for: it is replaced whole with this release's text in any layout), names each change and keeps the original in the last commit or a saved copy, and leaves anything your team changed; an update replaces `TECH_DEBT.md`, `SECURITY_FINDINGS.md`, `LEARNINGS.md`, `FRAMEWORK-CONTEXT.md`, `docs/ARCHITECTURE.md`, `docs/architecture-decisions.md`, `docs/wiki/INDEX.md` or `.claude/guard-allowlist.txt` with this release's text only when it is still exactly a text an earlier release shipped there, and brings the `version` and `applied` lines in the `AGENTS.md` header in step with `.claude/framework-version.json` when the header has the shipped shape; when `AGENTS.md` is still the copy an older release generated, the first update to the current layout moves `CLAUDE.md`'s text into it and removes `CLAUDE.md`, and otherwise a `LAYOUT:` line asks you to merge by hand; an update removes a `CLAUDE.md` that holds only the framework's import lines (the stub this edition's releases 0.91.0 to 0.98.4 shipped), once the last commit or a saved copy holds the original, and from a `CLAUDE.md` your team wrote in it removes only the framework's own exact import lines and comment, never moving or deleting what your team wrote (the update names the file on every run, and an AI agent running it is told to show you where each line would go in `AGENTS.md` and to delete the file only after you agree); `.claude/CLAUDE.md` and `CLAUDE.local.md` are never changed; `-Reinstall` removes such a stub and moves an edited `CLAUDE.md`, and an `AGENTS.md` that differs from this release's, to `docs/pre-adoption/` (an `AGENTS.md` already equal to it stays), unless an adoption is pending, and replaces an old seeded file and rewrites old seed lines as an update does when your last commit holds the file (`docs/upgrade-checklist.md`). `CLAUDE.md`, `AGENTS.md`, `TECH_DEBT.md`, `SECURITY_FINDINGS.md`, `LEARNINGS.md`, `FRAMEWORK-CONTEXT.md`, `docs/ARCHITECTURE.md`, `docs/architecture-decisions.md`, `docs/wiki/INDEX.md` and `.claude/guard-allowlist.txt`. |
 | `mixed` | `.claude/settings.json`: the framework's hook registrations next to your own settings, saved to `.claude/.state/settings.json.pre-update` before each update. |
 
 | Path | What it is |
 |---|---|
 | `AGENTS.md` | Your conventions, architecture and common tasks: the one file you author. Read directly by Copilot agent surfaces, GitHub code review, Codex and Cursor. |
-| `CLAUDE.md` | Two import lines: `AGENTS.md` and the framework rules, for Claude Code. |
+| `.claude/rules/framework.md` | Two import lines, `@../../AGENTS.md` and `@../../.github/instructions/framework-rules.instructions.md`, that give Claude Code `AGENTS.md` and the framework rules. Framework-owned: an update refreshes it, so do not edit it. No `CLAUDE.md` ships; one your team keeps is yours, and the update names it. |
+| `.github/copilot-instructions.md` | Never installed by this edition; a file your team wrote there is yours and stays. The one exception is a copy the .NET edition's releases before 0.90.0 shipped or generated (its text, line endings aside, is one such a release shipped, or it opens with the retired `/generate-copilot` command's first line or carries its comment): an update keeps it and names it in a `NOTICE:` line, in a preview too, until you apply the update with `-RemoveLeftovers`, which removes it once the last commit or a saved copy holds it. GitHub lists Copilot Chat on GitHub.com and in Visual Studio, JetBrains IDEs, Eclipse and Xcode, and Copilot code review in VS Code, Visual Studio, JetBrains IDEs and Xcode, as reading this file and not `AGENTS.md`, so whether it goes is your team's decision: the update tells an AI agent that runs it to ask you before it passes `-RemoveLeftovers` (measured on the .NET edition with Claude Code only: in six headless runs the agent ended by asking in all six; not measured on this edition or on Copilot). |
+| `.github/skills/` | Never used by this edition (the .NET edition stopped using it in 0.82.0); skills live only in `.claude/skills/`, and the health check fails while `.github/skills` holds a file. An update removes a file there that is byte for byte the file at the same path under `.claude/skills/` (what the retired `scripts/sync-agent-files` copied) once the last commit or a saved copy holds it, names it in a `NOTICE:` line, and keeps any other file there, naming it, for you to move or delete. |
 | `.github/instructions/framework-rules.instructions.md` | The framework's rules (Verification Rules, Leanness, SOLID, Agentic Workflow). Framework-owned. |
 | `FRAMEWORK-CONTEXT.md` | Cross-repository context and the Known Hazard Areas. |
 | `TECH_DEBT.md`, `SECURITY_FINDINGS.md`, `LEARNINGS.md` | The debt register, the security register with deadlines, the append-only lessons log. |
 | `.claude/commands/`, `.agents/skills/` | Workflows, and their Copilot wrappers. |
 | `.claude/agents/`, `.github/agents/` | Reviewers, and their Copilot wrappers. |
 | `.claude/skills/` | Framework skills and your project skills. |
-| `.claude/hooks/`, `.claude/settings*.json`, `.github/hooks/` | Hooks and their registrations (PowerShell 7, with a Windows PowerShell 5.1 fallback). |
+| `.claude/hooks/`, `.claude/settings.json`, `.github/hooks/` | Hooks and their registrations (PowerShell 7). |
 | `.github/workflows/` | GitHub Actions; on Bitbucket, see [ci-integration.md](ci-integration.md). |
 | `specs/` | Specs written by `/design`. |
 | `tests/evals/` | A readable catalogue of the behaviour the framework intends. |
@@ -129,6 +132,17 @@ tools, Copilot's workspace index); `AGENTS.md > Repository Structure` says where
 
 Other tools: Gemini reads `GEMINI.md` by default and Aider reads these files only when configured to.
 Copilot's inline suggestions in VS Code read no instruction file.
+
+### What 1.x promises
+
+Within 1.x, breaking any of the first three takes a 2.0 release.
+
+1. **Update path.** An install from 0.91.0, this edition's first release, onward updates to any later release with one installer call. What to do after an update is in `CHANGELOG.md`.
+2. **Your files.** An update changes a `consumer-owned/protected` file only as the class table above says. A file of yours at a path a new release takes over is replaced, with a `NOTICE:` line naming the commit that holds your copy. `-Reinstall` also moves `AGENTS.md` and `CLAUDE.md` to `docs/pre-adoption/`, and changes the other protected files only as an update does.
+3. **Knowledge-file names.** `AGENTS.md` with its seven `##` sections and `### Verification Commands`, `FRAMEWORK-CONTEXT.md` with `## Known Hazard Areas`, `docs/wiki/INDEX.md`, `docs/architecture-decisions.md`, `LEARNINGS.md`, `TECH_DEBT.md` and `SECURITY_FINDINGS.md` keep their names, so a tool of yours that reads them keeps working.
+4. **Host versions.** A required version under "Supported hosts" in `docs/enforcement-surfaces.md` rises only in a release whose changelog says so.
+
+Not promised: what the hooks block (the guard's scope changes in most releases), what an agent does, or the list and wording of framework-owned files.
 
 ## Version
 

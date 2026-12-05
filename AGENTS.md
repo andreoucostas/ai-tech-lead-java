@@ -1,13 +1,13 @@
 <!--
 ai-tech-lead-framework
   template: java
-  version: 0.98.4
-  applied: 2026-11-04
-  After a framework update, copy these fields from .claude/framework-version.json.
+  version: 1.0.1
+  applied: 2026-12-05
+  An update keeps these fields in step with .claude/framework-version.json.
 -->
 # [Project Name]
 
-> This file is the repo-specific source of truth for AI-assisted development in this repository. Edit it here; `CLAUDE.md` only imports it for Claude Code.
+> This file is the repo-specific source of truth for AI-assisted development in this repository. Edit it here; Claude Code loads it through `.claude/rules/framework.md`.
 > **Framework rules** (Verification Rules, Leanness, SOLID, Agentic Workflow) are in [.github/instructions/framework-rules.instructions.md](./.github/instructions/framework-rules.instructions.md). If your agent has not already loaded that file, read it before planning or editing.
 > Run `/bootstrap` to populate it from your actual codebase.
 >
@@ -39,7 +39,7 @@ Evidence-backed dependency/data-flow diagram, when applicable.
 ## Conventions
 
 <!-- BOOTSTRAP_PENDING: run /bootstrap to replace this entire section with conventions observed in the actual codebase. -->
-<!-- Until /bootstrap, use applicable docs/defaults.md blocks only; the profile proves nothing. -->
+_Until `/bootstrap`, use applicable `docs/defaults.md` blocks only; the profile proves nothing._
 <!-- Each convention: one line, the rule and its reason. -->
 
 _Not yet populated. Until you run `/bootstrap`, the greenfield defaults in [docs/defaults.md](./docs/defaults.md) apply. After bootstrap, this section becomes the authoritative source._
@@ -72,7 +72,7 @@ evidence satisfies the gate:
 - `enforce-architecture` — wire the deterministic DIP/layering CI gate (ArchUnit)
 - `enforce-standards` — make compiler warnings, skipped tests, and static-analysis findings build-breaking (`-Xlint:all -Werror` + Checkstyle/PMD/SpotBugs `failOnViolation`)
 
-`/bootstrap` drafts a project skill under `.claude/skills/`, the shared canonical location for Claude Code and supported GitHub Copilot skill surfaces, for an operation this repository repeats at least three times; add its line here once the team approves the draft.
+`/bootstrap` writes a project skill under `.claude/skills/`, the shared canonical location for Claude Code and supported GitHub Copilot skill surfaces, for an operation this repository repeats at least three times, and adds its line here. Asked to remove one, delete its folder and its line here and add `## Declined recipe: <skill name>` to `LEARNINGS.md`, so it is not written again.
 
 **Registers**: [TECH_DEBT.md](./TECH_DEBT.md) tracks delivery debt. [SECURITY_FINDINGS.md](./SECURITY_FINDINGS.md) tracks security findings separately with remediation SLAs (Critical = 7 days, High = 30 days). Do not merge them — audit teams treat these differently. AI-assisted file changes are appended to [.claude/ai-audit.log](./.claude/ai-audit.log) automatically by the PostToolUse hook.
 

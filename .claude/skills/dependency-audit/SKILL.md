@@ -22,13 +22,18 @@ tooling must not be added merely because this distribution was selected.
 
 Derive each vulnerability, deprecated-dependency, and outdated-dependency command from `AGENTS.md >
 Conventions > Verification Commands`, committed CI, scripts, manifests, and configuration. Record
-the exact command and its evidence path before running it. Run only the evidenced form and report
-every unavailable scan category as **not available**; do not infer an `mvn` or `gradle` command,
-goal, task, or flag. Only as examples of what such evidence might name (never defaults): OWASP
-Dependency-Check (`dependency-check:check` / `dependencyCheckAnalyze`) for vulnerabilities,
-`versions:display-dependency-updates` or the Gradle Versions plugin's `dependencyUpdates` for outdated
-dependencies, and `dependency:tree` / `gradlew dependencies` to trace which dependency pulls in a
-vulnerable transitive.
+the exact command and its evidence path before running it. A repository-evidenced form wins. When
+none is evidenced and the gate above passed, these read-only scans need no recorded row, with the
+`pom.xml` as evidence, run at its build root through the wrapper committed there (`./mvnw`) else
+`mvn`, adding `-f <path>/pom.xml` when that root is not the repository root:
+`versions:display-dependency-updates` for outdated dependencies, and `dependency:tree` to trace
+which dependency pulls in a vulnerable transitive; on Gradle, only `dependencies` through the
+committed wrapper (`./gradlew dependencies`). Neither build tool has a built-in vulnerability or
+deprecation scan, and Gradle has none for outdated dependencies without a plugin the build applies.
+Report any scan that cannot run as **not available**; do not infer a build, test or install goal or
+task, any other plugin, or any command that writes. Only as examples of what such evidence might
+name (never defaults): OWASP Dependency-Check (`dependency-check:check` / `dependencyCheckAnalyze`)
+for vulnerabilities and the Gradle Versions plugin's `dependencyUpdates` for outdated dependencies.
 
 Read the output. For each **vulnerable** or **deprecated** dependency, note the `groupId:artifactId`, current version, the advisory severity, and the first fixed version.
 

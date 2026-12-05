@@ -5,10 +5,9 @@
 #     that keeps the framework honest about its own invariants;
 #   - a consumer repo (invoked by docs-sync-check) — the same invariants hold after install.
 # Checks: version-stamp sync (AGENTS.md header == framework-version.json == CHANGELOG head),
-# instruction layout (CLAUDE.md is the stub importing AGENTS.md and the framework rules), UTF-8
+# instruction layout (CLAUDE.md, or .claude/rules/framework.md, imports AGENTS.md and the framework rules), UTF-8
 # BOM on framework .ps1 files, required PowerShell hook set, PS syntax of framework scripts, and
 # skills-directory policy.
-# 5.1-safe: no pwsh-only syntax.
 $ErrorActionPreference = 'Stop'
 
 # Anchor to the repo this script lives in (scripts/..), not the caller's cwd — running from
@@ -95,15 +94,40 @@ if ($isTemplateRepo -and $vJson) {
     }
 }
 
-# --- 2. Instruction layout: AGENTS.md holds the instructions, CLAUDE.md imports it ------------
-# Claude Code reads AGENTS.md itself only when no CLAUDE.md exists, and not on every host
-# configuration, so CLAUDE.md stays as a stub whose two imports are what deliver both files.
+# --- 2. Instruction layout: AGENTS.md holds the instructions, .claude/rules/framework.md delivers them -------
+# No CLAUDE.md ships from 1.0.0. Claude Code reaches AGENTS.md and the framework rules through the bridge,
+# .claude/rules/framework.md; a repository the bridge could not be written in (or one not updated yet) is also served by a
+# CLAUDE.md that imports both. A CLAUDE.md a team kept is a NOTE, never a failure: consumer CI runs this check.
 function Test-ImportLine($Lines, [string[]]$Import) {
     return [bool](@($Lines) | Where-Object { $Import -ccontains $_.Trim() } | Select-Object -First 1)
 }
-$layoutHelp = 'Move the project instructions into AGENTS.md and make CLAUDE.md the two-import stub (docs/upgrade-checklist.md).'
+$layoutHelp = 'Move the project instructions into AGENTS.md, then delete CLAUDE.md (docs/upgrade-checklist.md).'
+# The retired mirror always opened with this banner; prose about generated files is the consumer's.
+function Test-AgentsFile($ag) {
+    $firstLine = @($ag | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+    if ($firstLine.Count -eq 1 -and $firstLine[0].TrimStart([char]0xFEFF).StartsWith('<!-- GENERATED FILE', [StringComparison]::Ordinal)) {
+        Fail "AGENTS.md still carries the retired generated-mirror banner. If it is the old mirror: $layoutHelp If you wrote this file, delete that first line."
+    } elseif (-not ($ag -ccontains '## Boy Scout Rule')) {
+        Fail "AGENTS.md is missing section '## Boy Scout Rule'."
+    } else { OK 'AGENTS.md is the project instruction file.' }
+}
+# The bridge, when present, is the other route: two import lines, compared after dropping a final CR (a CRLF checkout).
+$bridgeDelivers = $false
+if (Test-Path -LiteralPath (Get-RepoPath '.claude/rules/framework.md') -PathType Leaf) {
+    $bridgeLines = @(Get-Content -LiteralPath (Get-RepoPath '.claude/rules/framework.md') | ForEach-Object { $_.TrimEnd("`r") })
+    $bridgeDelivers = ($bridgeLines -ccontains '@../../AGENTS.md') -and ($bridgeLines -ccontains '@../../.github/instructions/framework-rules.instructions.md')
+}
 if (-not (Test-Path -LiteralPath (Get-RepoPath 'AGENTS.md') -PathType Leaf)) {
     Fail "AGENTS.md is missing. $layoutHelp"
+} elseif ($bridgeDelivers) {
+    # Claude Code reaches both files through .claude/rules/framework.md, so a CLAUDE.md is not needed for them.
+    OK '.claude/rules/framework.md imports AGENTS.md and the framework rules.'
+    Test-AgentsFile @(Get-Content -LiteralPath (Get-RepoPath 'AGENTS.md'))
+    foreach ($leftover in @('CLAUDE.md', '.claude/CLAUDE.md')) {
+        if (Test-Path -LiteralPath (Get-RepoPath $leftover)) {
+            Write-Output "NOTE: $leftover is still present. AGENTS.md is the one instruction file; move what your team keeps from $leftover into AGENTS.md and delete it (docs/upgrade-checklist.md, section ""A CLAUDE.md your team edited"")."
+        }
+    }
 } elseif (-not (Test-Path -LiteralPath (Get-RepoPath 'CLAUDE.md') -PathType Leaf)) {
     Fail 'CLAUDE.md is missing - Claude Code needs it to import AGENTS.md and the framework rules.'
 } else {
@@ -117,16 +141,10 @@ if (-not (Test-Path -LiteralPath (Get-RepoPath 'AGENTS.md') -PathType Leaf)) {
     if (-not (Test-ImportLine $cl '@.github/instructions/framework-rules.instructions.md')) {
         Fail 'CLAUDE.md does not import .github/instructions/framework-rules.instructions.md - Claude Code would run without the framework rules.'
     } else { OK 'CLAUDE.md imports the framework rules.' }
-    # The retired mirror always opened with this banner; prose about generated files is the consumer's.
-    $firstLine = @($ag | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
-    if ($firstLine.Count -eq 1 -and $firstLine[0].TrimStart([char]0xFEFF).StartsWith('<!-- GENERATED FILE', [StringComparison]::Ordinal)) {
-        Fail "AGENTS.md still carries the retired generated-mirror banner. If it is the old mirror: $layoutHelp If you wrote this file, delete that first line."
-    } elseif (-not ($ag -ccontains '## Boy Scout Rule')) {
-        Fail "AGENTS.md is missing section '## Boy Scout Rule'."
-    } else { OK 'AGENTS.md is the project instruction file.' }
+    Test-AgentsFile $ag
 }
 
-# --- 4. Framework .ps1 files carry a UTF-8 BOM (Windows PowerShell 5.1 requirement) -----------
+# --- 4. Framework .ps1 files carry a UTF-8 BOM (byte stability of shipped scripts) -------------
 $scanDirs = @('.claude/hooks','scripts','tests/hooks') | Where-Object { Test-Path -LiteralPath (Get-RepoPath $_) }
 # In a consumer repository scripts/ is shared with the consumer's own scripts, which are not the
 # framework's to police: check only the .ps1 files framework-ownership.json lists. The marked
@@ -200,10 +218,27 @@ if ($parseFails.Count -gt 0) { Fail ("PS syntax errors: " + ($parseFails -join '
 # --- 7. Canonical project-skill location ------------------------------------------------------
 # GitHub Copilot documents .claude/skills as a project-skill location. A second .github/skills
 # tree is therefore a higher-priority shadow and a migration defect, not a mirror to repair.
+# A tree an earlier update emptied (folders only, no file at any depth) holds no skill, so it counts as absent. A symbolic
+# link or junction at any depth, the path itself included, counts as a file: Copilot reads skills through one, and the walk
+# never follows it. A folder that cannot be read counts as holding a file.
+function Test-HoldsFileOrLink([string]$Path) {
+    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
+        if (-not $child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+        if (Test-HoldsFileOrLink $child.FullName) { return $true }
+    }
+    return $false
+}
+$githubSkillsHeld = $false
 if (Test-Path -LiteralPath (Get-RepoPath '.github/skills')) {
+    try {
+        $githubSkillsRoot = Get-Item -LiteralPath (Get-RepoPath '.github/skills') -Force -ErrorAction Stop
+        $githubSkillsHeld = (-not $githubSkillsRoot.PSIsContainer) -or ($githubSkillsRoot.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Test-HoldsFileOrLink $githubSkillsRoot.FullName)
+    } catch { $githubSkillsHeld = $true }
+}
+if ($githubSkillsHeld) {
     Fail '.github/skills exists — migrate its contents to .claude/skills, then remove the GitHub path.'
 } else {
-    OK 'canonical project skills use .claude/skills (.github/skills absent).'
+    OK 'canonical project skills use .claude/skills (.github/skills absent, or holding no file).'
 }
 $retiredSkillSync = @('scripts/sync-agent-files.ps1') |
     Where-Object { Test-Path -LiteralPath (Get-RepoPath $_) }

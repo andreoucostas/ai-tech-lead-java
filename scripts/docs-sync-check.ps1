@@ -43,8 +43,8 @@ if (Test-Path ".claude/adoption-pending.json") {
     Fail "adoption pending (.claude/adoption-pending.json present) — the installer detected pre-existing AI tooling. A developer must run /adopt (it cannot be model-invoked) to consolidate it; /adopt removes this marker immediately before its Phase-7 bootstrap."
 } else { OK "no adoption-pending marker." }
 
-# 1. AGENTS.md (the project instruction file) present, non-empty, bootstrapped. CLAUDE.md's
-#    stub shape is checked by template-checks (6b).
+# 1. AGENTS.md (the project instruction file) present, non-empty, bootstrapped. The bridge
+#    (.claude/rules/framework.md) that delivers it is checked by template-checks (6b).
 if (-not (Test-Path "AGENTS.md") -or ((Get-Item "AGENTS.md").Length -eq 0)) {
     Fail "AGENTS.md is missing or empty."
 } elseif (Select-String -Path "AGENTS.md" -Pattern "BOOTSTRAP_PENDING" -Quiet) {
@@ -75,10 +75,27 @@ if (-not (Test-Path "FRAMEWORK-CONTEXT.md")) {
 } else { OK "FRAMEWORK-CONTEXT.md present and populated." }
 
 # 5. Canonical project-skill location.
+# A tree an earlier update emptied (folders only, no file at any depth) holds no skill, so it counts as absent.
+# A symbolic link or junction at any depth, the path itself included, counts as a file: Copilot reads skills through one,
+# and the walk never follows it. A folder that cannot be read counts as holding a file.
+function Test-HoldsFileOrLink([string]$Path) {
+    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
+        if (-not $child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+        if (Test-HoldsFileOrLink $child.FullName) { return $true }
+    }
+    return $false
+}
+$githubSkillsHeld = $false
 if (Test-Path -LiteralPath ".github/skills") {
+    try {
+        $githubSkillsRoot = Get-Item -LiteralPath ".github/skills" -Force -ErrorAction Stop
+        $githubSkillsHeld = (-not $githubSkillsRoot.PSIsContainer) -or ($githubSkillsRoot.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Test-HoldsFileOrLink $githubSkillsRoot.FullName)
+    } catch { $githubSkillsHeld = $true }
+}
+if ($githubSkillsHeld) {
     Fail ".github/skills exists — migrate its contents to .claude/skills, then remove the GitHub path."
 } else {
-    OK "canonical project skills use .claude/skills (.github/skills absent)."
+    OK "canonical project skills use .claude/skills (.github/skills absent, or holding no file)."
 }
 
 # 6. README mentions each skill and agent (advisory) -- keep the reference tables current.
@@ -90,7 +107,7 @@ if (Test-Path 'README.md') {
     if ($missingDoc.Count -gt 0) { Write-Output ("NOTE: README.md does not mention: " + ($missingDoc -join ' ') + " — update the What's-in-the-box / subagents tables (they may have drifted). (advisory — not a failure)") }
 }
 
-# 6b. Deterministic framework checks (version-stamp sync, CLAUDE.md -> AGENTS.md instruction layout,
+# 6b. Deterministic framework checks (version-stamp sync, .claude/rules/framework.md -> AGENTS.md instruction layout,
 #     PowerShell hook/BOM checks) -- the same gate the template repo's CI runs after install.
 # Child process: template-checks.ps1 ends with `exit`, which would terminate this script if dot-run.
 $tc = Join-Path $here 'template-checks.ps1'
