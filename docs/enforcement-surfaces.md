@@ -225,7 +225,7 @@ organization enforces.
 > read the same way: the lines it adds to each file, checked against that file's path (and its new
 > path when the patch moves it), never its context lines; a patch with more than 200 file
 > sections or 400 paths (its own and each different `*** Move to:` target) or 8000 `*** Move to:` lines, or an `apply_patch` call the guard cannot read, is blocked. A suppression in a `.java` file
-> (`// NOSONAR`, `// NOPMD`, `CHECKSTYLE:OFF`, `@SuppressFBWarnings`, a `@SuppressWarnings` naming
+> (`NOSONAR` in a comment, `// NOPMD`, `CHECKSTYLE:OFF`, `@SuppressFBWarnings`, a `@SuppressWarnings` naming
 > `all` or a rule) or a skipped test (`@Disabled`, `@Ignore`, `@Test(enabled = false)`) is the
 > exception: it is compared with the text the write replaces (an edit's old
 > text, the lines a patch section removes, the file on disk under a whole-file write). A directive is
@@ -277,16 +277,31 @@ organization enforces.
 > address, under a `connectionString` key, in a quoted `"ConnectionStrings": { … }` object (the .NET
 > `appsettings.json` layout, which a service beside your Java code may carry), or with no key before
 > it (a SQL Server JDBC URL such as `"jdbc:sqlserver://db;user=svc;password=…"` passed to
-> `DriverManager.getConnection`, or a string assigned to a variable); and, in a Spring `application*`
-> or `bootstrap*` `.properties`, `.yml` or `.yaml` file, a quoted or unquoted value of 8 or more
-> characters under a key ending in one of those names (`spring.datasource.password=…`,
-> `password: …`). Every match, and every password inside a matched connection string, is checked. A
-> placeholder word such as `<from-vault>`, `changeme`, `example` or `${VAR}` (in Spring configuration
-> also `changeit`) anywhere in the matched text excuses it (for a URL, only in the password itself);
-> a release-pipeline token such as `#{X}#`, `__X__` or `$(X)` excuses only a value that is exactly
-> the token. A connection string with no key before it is read when its quoted one-line literal holds
-> at least two `;`-separated `key=value` pairs, one of them a `Password=`, `Pwd=` or
-> `SharedAccessKey=` pair (the key may carry a prefix such as `Db2Password` or `Proxy.Password`, and
+> `DriverManager.getConnection`, or a string assigned to a variable); a JDBC URL's password, in a
+> `.java` file or anywhere in a Spring file below (`spring.datasource.url=jdbc:…`): a `password=` or
+> `pwd=` value of 4 or more characters after `?`, `&`, `;` or `:`, the `user:password@` of
+> `"jdbc:mysql://svc:…@db/app"`, or Oracle's `jdbc:oracle:thin:svc/…@`; in a `.java` file, a quoted
+> literal of 8 or more characters passed alone to a setter whose name ends in one of those names
+> (`ds.setPassword("…")`, `setKeyStorePassword`, `setSecretKey`), and a literal third argument of 4
+> or more characters to `getConnection(url, "svc", "…")`; and, in a Spring `application*` or
+> `bootstrap*` `.properties`, `.yml` or `.yaml` file, a quoted or unquoted value of 8 or more
+> characters under a key ending in one of those names or in `secret-key`
+> (`spring.datasource.password=…`, `password: …`, a YAML list item `- password: …`, a `.properties`
+> key and value separated by blanks), and the literal default of a placeholder
+> (`${DB_PASSWORD:…}`); such a value is read up to its first blank (a Google app password written
+> in four groups of four letters is read whole) and may hold `#` and quotes (a blank and `#` start a
+> comment). Every match, and every password inside a matched connection string, is checked. A
+> placeholder word such as `<from-vault>`, `changeme`, `example` or `${VAR}` (in Spring
+> configuration also `changeit`, `yoursecret` or `YourKeyHere`, `redacted`, a value that opens with
+> `change_me`, `change-me` or `replace-with`, and `disabled` or `undefined` on its own) anywhere in
+> the matched text excuses it (for a URL, a JDBC URL and `getConnection`, only in the
+> password itself, which is also excused when it only illustrates or repeats the user name, as
+> above, or opens with `$`, `<`, `%` or `@` or is a `{0}` hole; in Spring configuration, only in the
+> value); a release-pipeline token such as `#{X}#`, `__X__` or `$(X)` excuses only a value that is
+> exactly the token. In Spring configuration a jasypt `ENC(…)`, a Spring Cloud Config `{cipher}…` or
+> a Maven-filtered `@db.password@` value, quoted or not, is not a literal. A connection string with
+> no key before it is read when its quoted one-line literal holds at least two `;`-separated
+> `key=value` pairs, one of them a `Password=`, `Pwd=` or `SharedAccessKey=` pair (the key may carry a prefix such as `Db2Password` or `Proxy.Password`, and
 > `=` must touch the key and the value), or holds that one pair, with or without a trailing `;`, as a
 > piece of a longer string: the argument of `.append(` or `.appendLine(` (in any letter case), or
 > joined by `+` (blanks and newlines allowed) to the next or the previous quoted literal when that
@@ -304,11 +319,14 @@ organization enforces.
 > (500 token values in a `ConnectionStrings` object pass, the 501st blocks).
 > **Left to CI secret scanning (not matched):** an unquoted value outside those Spring files (an
 > `.env` line, a `db.properties` of your own, a YAML scalar elsewhere) unless it has one of the key
-> formats above; a named value shorter than 8 characters; a password in an unquoted JDBC URL
-> (`spring.datasource.url=jdbc:…?password=…`, whose key is `url`), in a quoted JDBC URL's query
-> string (`"jdbc:postgresql://db/app?user=svc&password=…"`), or in a JDBC URL's `user:password@`
-> (`"jdbc:mysql://svc:…@db/app"`, which does not start with a plain scheme); a password passed as an
-> argument (`ds.setPassword("…")`, `DriverManager.getConnection(url, "svc", "…")`); a `Map` or
+> formats above; an XML property such as `<property name="password" value="…"/>`
+> (`persistence.xml`, `hibernate.cfg.xml`); a named value shorter than 8 characters; a Spring value
+> that an edit replaces on its own, its key outside the edit (the edit caveat above), the text of a
+> Spring value outside its `${…}` placeholders, and a Spring value's words after its first blank; a JDBC URL in any other file, a JDBC key other
+> than `password` or `pwd` (`sslpassword=`), and a JDBC URL split by `+`; a
+> literal passed to a builder or a constructor (`.password("…")`, `new PasswordAuthentication("svc",
+> "…")`) or as `"…".toCharArray()`, a setter literal shorter than 8 characters, and a two-argument
+> `dataSource.getConnection("svc", "…")` (other APIs share that shape); a `Map` or
 > `Properties` entry such as `props.put("password", "…")`; a ternary fallback (`… : "…"`); a
 > connection string inside a Java text block, and any that spans lines; a Redis `,password=`
 > pair; `String.join(";", …)` and a piece added by `.add(`; a piece joined to a neighbour that holds no
@@ -317,21 +335,27 @@ organization enforces.
 > JDBC neighbour with no `=`; a `:` in a neighbouring key; a no-break space or vertical tab before the
 > key; a password that opens with `@`; a URL with an empty user (`redis://:pw@host`) or a password
 > that opens with `%`, and a URL password that holds a raw `#` or `?`; a one-pair literal on its own;
-> a name that does not end in one of the words above (`SecretKey`); other key formats, such as
+> a name that does not end in one of the words above (`String SecretKey = "…"`; Spring's
+> `secret-key` and a `setSecretKey` setter are read); other key formats, such as
 > Stripe's `sk_live_`; ConnectionStrings entries after a brace in a JSON comment or after a nested
 > object; a URL password outside a quoted literal; and anything the edit and shell caveats above
 > exclude. The guard, which this edition shares with the .NET and Angular editions, owns a form only
 > when a credential name or constructor sits beside a quoted literal on one line, an agent writes it
-> by accident, it matches in linear time, and a survey of real files finds no false block; those
-> forms were chosen and surveyed on C# and TypeScript code, not on Java (it also reads C# and
-> TypeScript spellings this page does not list). A generic high-entropy rule was rejected because
+> by accident, it matches in linear time, and a survey of real files finds no false block; the
+> shared forms were chosen and surveyed on C# and TypeScript code (the guard also reads C# and
+> TypeScript spellings this page does not list), and this edition's own forms (the JDBC URL, setter,
+> `getConnection` and Spring checks) on 2,062 real Java and Spring files from public repositories
+> (1,005 `.java` files that use JDBC, a credential setter or `NOSONAR`, and 1,057 Spring files), where
+> every write they newly block holds a literal credential. A generic high-entropy rule was rejected because
 > hardcoded passwords are low-entropy and it blocks hashes and GUIDs. **False blocks:** compact code
 > with no spaces between two literals (`u.Name="bob";u.Password=Hash(p);…`), and a message or SQL
 > text that is one piece of a longer string, such as a `Password=required;` message joined to an
 > `Email=required;` piece. In a `.java` file the guard also blocks `@Disabled`, `@Ignore` and
 > `@Test(enabled = false)`, `assertTrue(true)`-style tautologies, and analyzer silencing
-> (`// NOSONAR`, `// NOPMD`, `CHECKSTYLE:OFF`, `@SuppressFBWarnings`, and `@SuppressWarnings` naming
-> `all` or a PMD, Checkstyle or Sonar rule); a narrow `@SuppressWarnings("unchecked")` passes.
+> (`NOSONAR` anywhere in a `//` comment or in a `/* */` comment on the line the `/*` opens, since
+> Sonar honours it in any comment; `// NOPMD`, `CHECKSTYLE:OFF`, `@SuppressFBWarnings`, and
+> `@SuppressWarnings` naming `all` or a PMD, Checkstyle or Sonar rule); a narrow
+> `@SuppressWarnings("unchecked")` passes. A `NOSONAR` on a later line of a block comment is not read.
 >
 > **Team waiver:** a path listed in `.claude/guard-allowlist.txt` skips the key-format and credential checks (a real secret written there passes), not the suppression and test checks; every agent write to that file, an empty edit, a patch deletion and an 8.3 short name included, is blocked, so your team edits it by hand and reviews it in a pull request (a shell command that edits it is not seen).
 >

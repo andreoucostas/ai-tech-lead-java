@@ -464,6 +464,59 @@ $GuardCases = @(
     @{ n='lambda parameter named secret returning a prefixed string (allow)'; f='src/Vault.cs'; c='var names = keys.Select(secret => "kv-prod-" + secret);'; block=$false }
     @{ n='TypeScript arrow parameter named password returning a message (allow)'; f='src/val.ts'; c="const msg = { tooShort: password => 'Password is too short' };"; block=$false }
     @{ n='TypeScript arrow parameter named apiKey returning a header name (allow)'; f='src/http.ts'; c="const h = keys.map(apiKey => 'X-Api-Key-Header');"; block=$false }
+    # JDBC credentials in .java code: a JDBC URL's query-string password or user:password@ (Oracle thin: user/password@), a
+    # literal passed to a setter whose name ends in a credential word, and getConnection's literal password.
+    @{ n='JDBC URL query-string password in .java'; f='src/main/java/com/acme/Db.java'; c="String url = `"jdbc:postgresql://db/app?user=app&password=$sqlPassword`";"; block=$true }
+    @{ n='JDBC URL user:password@ in .java'; f='src/main/java/com/acme/Db.java'; c="String url = `"jdbc:mysql://app:$sqlPassword@db:3306/app`";"; block=$true }
+    @{ n='Oracle thin JDBC URL user/password@ in .java'; f='src/main/java/com/acme/Db.java'; c="String url = `"jdbc:oracle:thin:app/$sqlPassword@//db:1521/svc`";"; block=$true }
+    @{ n='SQL Server JDBC URL password in braces in .java'; f='src/main/java/com/acme/Db.java'; c="String url = `"jdbc:sqlserver://db:1433;databaseName=app;user=app;password={$sqlPassword}`";"; block=$true }
+    @{ n='setPassword literal in .java'; f='src/main/java/com/acme/Db.java'; c="ds.setPassword(`"$sqlPassword`");"; block=$true }
+    @{ n='DriverManager.getConnection password literal'; f='src/main/java/com/acme/Db.java'; c="Connection c = DriverManager.getConnection(url, `"app`", `"$sqlPassword`");"; block=$true }
+    @{ n='getConnection password literal on a line of its own'; f='src/main/java/com/acme/Db.java'; c="Connection c = DriverManager.getConnection(`n        url,`n        `"app`",`n        `"$sqlPassword`");"; block=$true }
+    # Spring configuration: a JDBC URL under any key, a value holding # or a quote, a placeholder's literal default, a
+    # placeholder word in the key only, a secret-key name, a properties blank separator and a YAML list item.
+    @{ n='Spring JDBC URL query-string password'; f='src/main/resources/application.properties'; c="spring.datasource.url=jdbc:mysql://db/app?user=app&password=$sqlPassword"; block=$true }
+    @{ n='Spring YAML JDBC URL user:password@'; f='src/main/resources/application.yml'; c="spring:`n  datasource:`n    url: jdbc:mysql://app:$sqlPassword@db/app"; block=$true }
+    @{ n='Spring password holding a #'; f='src/main/resources/application.properties'; c='spring.datasource.password=Pa#ssw0rd2024!'; block=$true }
+    @{ n='Spring YAML password holding a #'; f='src/main/resources/application.yml'; c="spring:`n  datasource:`n    password: Pa#ssw0rd2024!"; block=$true }
+    @{ n='Spring placeholder with a literal default'; f='src/main/resources/application.properties'; c="spring.datasource.password=`${DB_PASSWORD:$sqlPassword}"; block=$true }
+    @{ n='Spring YAML quoted placeholder with a literal default'; f='src/main/resources/application.yml'; c="spring:`n  datasource:`n    password: `"`${DB_PASSWORD:$sqlPassword}`""; block=$true }
+    @{ n='Spring placeholder word in the key only'; f='src/main/resources/application.properties'; c="partner.example-api.password=$sqlPassword"; block=$true }
+    @{ n='Spring Cloud AWS secret-key'; f='src/main/resources/application.properties'; c="spring.cloud.aws.credentials.secret-key=$sqlPassword"; block=$true }
+    @{ n='Spring properties blank separator'; f='src/main/resources/application.properties'; c="spring.datasource.password $sqlPassword"; block=$true }
+    @{ n='Spring YAML list item password'; f='src/main/resources/application.yml'; c="users:`n  - password: $sqlPassword`n    name: admin"; block=$true }
+    @{ n='Spring password holding a quote'; f='src/main/resources/application.properties'; c="spring.datasource.password=it's-$sqlPassword"; block=$true }
+    @{ n='Spring Google app password in four groups'; f='src/main/resources/application.properties'; c='spring.mail.password=qwer tyui opas dfgh'; block=$true }
+    # Sonar honours NOSONAR anywhere in any comment's line (sonar-java CommentLinesVisitor: commentLine.contains("NOSONAR")).
+    @{ n='java NOSONAR after other comment text'; f='src/main/java/com/acme/Foo.java'; c='int x = compute(); // reviewed, NOSONAR'; block=$true }
+    @{ n='java NOSONAR in a block comment'; f='src/main/java/com/acme/Foo.java'; c='int x = compute(); /* NOSONAR */'; block=$true }
+    @{ n='edit adds NOSONAR to an existing comment'; f='src/main/java/Foo.java'; o='int x = compute(); // reviewed'; c='int x = compute(); // reviewed, NOSONAR'; block=$true }
+    # Encrypted and build-filtered Spring values are not literals; placeholders, variables, an empty or repeated password and
+    # a documentation password stay allowed.
+    @{ n='Spring jasypt ENC() value (allow)'; f='src/main/resources/application.properties'; c='spring.datasource.password=ENC(G6N718UuyPE5bHyWKyuLQSm02auQPUtm)'; block=$false }
+    @{ n='Spring YAML {cipher} value (allow)'; f='src/main/resources/application.yml'; c="spring:`n  datasource:`n    password: '{cipher}AQA2b3c4d5e6f7a8b9c0d1e2'"; block=$false }
+    @{ n='Spring properties {cipher} value (allow)'; f='src/main/resources/bootstrap.properties'; c='spring.datasource.password={cipher}AQA2b3c4d5e6f7a8b9c0d1e2'; block=$false }
+    @{ n='Spring Maven-filtered @...@ value (allow)'; f='src/main/resources/application.properties'; c='spring.datasource.password=@db.password@'; block=$false }
+    @{ n='Spring placeholder with a placeholder default (allow)'; f='src/main/resources/application.properties'; c='spring.datasource.password=${DB_PASSWORD:${VAULT_DB_PASSWORD}}'; block=$false }
+    @{ n='Spring placeholder with an empty default (allow)'; f='src/main/resources/application.properties'; c='spring.datasource.password=${DB_PASSWORD:}'; block=$false }
+    @{ n='Spring prose placeholder holding blanks (allow)'; f='src/main/resources/application.yml'; c="spring:`n  mail:`n    password: your gmail app password"; block=$false }
+    @{ n='Spring placeholder with a change_me default (allow)'; f='src/main/resources/application.properties'; c='spring.datasource.password=${DB_PASSWORD:change_me}'; block=$false }
+    @{ n='Spring YAML password with only a comment (allow)'; f='src/main/resources/application.yml'; c="spring:`n  datasource:`n    password: # set DB_PASSWORD at deploy time"; block=$false }
+    @{ n='Spring properties continuation line that starts with password (allow)'; f='src/main/resources/application.properties'; c="app.notice=Reset your account \`n    password reminder email text"; block=$false }
+    @{ n='Spring JDBC URL with placeholder credentials (allow)'; f='src/main/resources/application.properties'; c='spring.datasource.url=jdbc:postgresql://${DB_HOST}/app?user=${DB_USER}&password=${DB_PASSWORD}'; block=$false }
+    @{ n='JDBC URL password joined from a variable (allow)'; f='src/main/java/com/acme/Db.java'; c='String url = "jdbc:postgresql://db/app?user=app&password=" + password;'; block=$false }
+    @{ n='JDBC URL with format specifiers (allow)'; f='src/main/java/com/acme/Db.java'; c='String url = String.format("jdbc:postgresql://%s/app?user=%s&password=%1$s", host, user, pw);'; block=$false }
+    @{ n='JDBC URL with MessageFormat holes (allow)'; f='src/main/java/com/acme/Db.java'; c='String url = MessageFormat.format("jdbc:sqlserver://{0};user={1};password={2}", host, user, pw);'; block=$false }
+    @{ n='JDBC URL with a port and no credentials (allow)'; f='src/main/java/com/acme/Db.java'; c='String url = "jdbc:mysql://db:3306/app?useSSL=true&user=app";'; block=$false }
+    @{ n='JDBC documentation URL with password=secret (allow)'; f='src/main/java/com/acme/Db.java'; c='// e.g. jdbc:postgresql://localhost/test?user=fred&password=secret&ssl=true'; block=$false }
+    @{ n='setPassword from the environment (allow)'; f='src/main/java/com/acme/Db.java'; c='ds.setPassword(System.getenv("DB_PASSWORD"));'; block=$false }
+    @{ n='setter that does not end in a credential word (allow)'; f='src/main/java/com/acme/Db.java'; c='config.setPasswordResetUrl("https://app.local/reset-password");'; block=$false }
+    @{ n='getConnection with variables (allow)'; f='src/main/java/com/acme/Db.java'; c='Connection c = DriverManager.getConnection(url, user, password);'; block=$false }
+    @{ n='getConnection with an empty password (allow)'; f='src/main/java/com/acme/Db.java'; c='Connection c = DriverManager.getConnection("jdbc:h2:mem:app", "sa", "");'; block=$false }
+    @{ n='getConnection password that repeats the user (allow)'; f='src/main/java/com/acme/Db.java'; c='Connection c = DriverManager.getConnection(url, "guest", "guest");'; block=$false }
+    @{ n='java NOSONAR outside a comment (allow)'; f='src/main/java/com/acme/Foo.java'; c='private static final String MARKER = "NOSONAR";'; block=$false }
+    @{ n='edit keeps an existing // reviewed, NOSONAR (allow)'; f='src/main/java/Foo.java'; o='int x = compute(); // reviewed, NOSONAR'; c='int x = compute(1); // reviewed, NOSONAR'; block=$false }
+    @{ n='edit keeps an existing /* NOSONAR */ (allow)'; f='src/main/java/Foo.java'; o='int x = compute(); /* NOSONAR */'; c='int x = compute(1); /* NOSONAR */'; block=$false }
 )
 
 # The edit events of the two surfaces, for the cases that carry o: Claude Code's Edit (file_path, old_string, new_string)

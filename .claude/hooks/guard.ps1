@@ -1098,8 +1098,13 @@ foreach ($write in $writes) {
         # Each pattern is tried only when the text holds the word it cannot match without (an ordinal Contains, about
         # 1 ms on 2 MB where a regex scan of it costs about 60): Test-GuardPattern reads this text first and returns
         # false without a match, so the decisions are the same and a large write is not scanned eleven times.
+        # Sonar honours NOSONAR anywhere in any comment's line (sonar-java's CommentLinesVisitor tests each comment line
+        # for the text, case-sensitively), so it counts after other text in a // comment and in a /* comment on the line
+        # the /* opens. Each run stops at the next // (or, from a /*, at a */, /* or //), where a match can start again,
+        # so a line of many openings is read once.
         $javaText = [string]$content
-        if ((($javaText.Contains('NOSONAR') -or $javaText.Contains('NOPMD')) -and (Test-GuardPattern '//\s*(NOSONAR|NOPMD)\b' 'test-defeat/suppression' -Adds)) -or
+        if (($javaText.Contains('NOSONAR') -and (Test-GuardPattern '//(?:(?!//)[^\r\n])*?NOSONAR|/\*(?:(?!\*/|/\*|//)[^\r\n])*?NOSONAR' 'test-defeat/suppression' -Adds)) -or
+            ($javaText.Contains('NOPMD') -and (Test-GuardPattern '//\s*NOPMD\b' 'test-defeat/suppression' -Adds)) -or
             ($javaText.Contains('CHECKSTYLE') -and (Test-GuardPattern 'CHECKSTYLE[:.]OFF' 'test-defeat/suppression' -Adds -Closer 'CHECKSTYLE[:.]ON\b')) -or
             ($javaText.Contains('SuppressFBWarnings') -and (Test-GuardPattern '@(edu\.umd\.cs\.findbugs\.annotations\.)?SuppressFBWarnings\b' 'test-defeat/suppression' -Adds)) -or
             ($javaText.Contains('SuppressWarnings') -and (Test-GuardPattern '@(java\.lang\.)?SuppressWarnings\s*\((?:(?!@(?:java\.lang\.)?SuppressWarnings\s*\()[^)])*"(all|PMD\b[^"]*|checkstyle:[^"]*|java:S\d+|squid:[^"]*)"' 'test-defeat/suppression' -Adds))) { $reasons +="adds an analyzer suppression (NOSONAR / NOPMD / CHECKSTYLE:OFF / @SuppressFBWarnings / @SuppressWarnings naming all or a rule) — Verification Rule #7: failures are signals, fix the cause" }
@@ -1185,10 +1190,15 @@ foreach ($write in $writes) {
             }
         }
     }
-    # The key carries the Spring file-name test: a section that moves notes.txt to application.properties must not
-    # reuse the .txt result, which never ran the Spring check below.
+    # The key carries the Spring and .java file-name tests: a section that moves notes.txt to application.properties or
+    # Db.java must not reuse the .txt result, which never ran the Spring and JDBC checks below.
     $springConfig = [regex]::IsMatch($fileName, '^(application|bootstrap)[^\\/]*\.(properties|ya?ml)$', $ci)
-    $credKey = 'credential|' + $write.Group + '|' + $springConfig + '|' + $diskPath
+    $springProperties = $springConfig -and [regex]::IsMatch($fileName, '\.properties$', $ci)
+    $javaSource = [regex]::IsMatch($fileName, '(\.java|~[0-9]+\.jav)$', $ci)
+    # A Spring value that is a jasypt ENC(...), a Spring Cloud Config {cipher}... or a Maven-filtered @key@ is encrypted or
+    # replaced at build time, not a literal; the quoted check below and the Spring check both let it through.
+    $springSealed = '^(?:ENC\(.*\)|\{cipher\}.*|@[^@\s]+@)$'
+    $credKey = 'credential|' + $write.Group + '|' + $springConfig + '|' + $springProperties + '|' + $javaSource + '|' + $diskPath
     if (-not $credentialExempt -and $scanCache.ContainsKey($credKey)) { $reasons += $scanCache[$credKey] }
     elseif (-not $credentialExempt) {
         $credStart = @($reasons).Count
@@ -1218,6 +1228,7 @@ foreach ($write in $writes) {
         function Test-CredentialMatch($Match, [int]$Shift) {
             $v = $Match.Groups['v']
             if (-not (Add-ExaminedValue ($Shift + $v.Index + $v.Length))) { return $false }
+            if ($springConfig -and [regex]::IsMatch($v.Value, $springSealed, $ci)) { return $false }   # Java edition: see $springSealed
             # The two forms that need no credential name (NetworkCredential, a URL) judge the password value alone: a
             # placeholder word in the user name or the host ("noreply@example.com") excuses nothing, and a password that
             # only illustrates (pass, password, secret) or repeats the user name (guest:guest, a published default) is no secret.
@@ -1344,18 +1355,82 @@ foreach ($write in $writes) {
         if ($credentialHit) {
             $reasons += "assigns a hardcoded credential literal — move it to env vars / a vault"
         }
-        # Spring configuration files hold values unquoted (spring.datasource.password=..., password: ...),
-        # which the quoted-literal heuristic above cannot see. A ${...} placeholder is the expected form, and a
-        # release-pipeline token stands in for its value as above. Every match is checked, so an earlier
-        # placeholder cannot hide a later literal; the key name spells each i as the quoted check does.
+        # Spring configuration files hold values unquoted (spring.datasource.password=..., password: ...), which the
+        # quoted-literal heuristic above cannot see. A line is a key when, after any YAML list markers ("- password: ..."),
+        # its key ends in a credential name or in secret-key and ":" or "=" follows, or, in a .properties file, blanks do;
+        # a line that continues the one before it (which ends in "\") is not a key. The value is the rest of the line: a
+        # quoted value up to its closing quote, else the text before a blank and "#" (a comment), trimmed, so it may hold
+        # "#" and quotes. A value holding ${...} is judged by the default of each ${NAME:default} in it, so ${DB_PASSWORD}
+        # passes and ${DB_PASSWORD:hunter2hunter2} does not. What is judged is read up to its first blank, as prose
+        # ("your gmail app password") and template expressions ("(( grab x ))") hold blanks, except a Google app password
+        # written in four groups of four letters. It is a literal when it holds 8 or more characters and is no placeholder
+        # word (in Spring configuration also yoursecret, YourKeyHere and redacted anywhere, a value that opens with
+        # change_me, change-me or replace-with, and disabled, undefined or not-set on their own; a secret that only
+        # mentions change-me later, such as ..._CHANGE_ME_IN_PRODUCTION, is still a literal), release-pipeline token or
+        # $springSealed value. Only the value is read, so a placeholder word
+        # in the key (partner.example-api.password) excuses nothing. Every match is checked, so an earlier placeholder
+        # cannot hide a later literal; the key name spells each i as the quoted check does. The pattern itself passes over
+        # a line whose value is shorter than 8 characters or only a ${NAME} placeholder (quoted or not, before an optional
+        # comment), which can hold no literal, so a file of many such lines is not read line by line here.
         if ($springConfig) {
-            $springPlaceholder = '(changeme|changeit|placeholder|your[_-]|example|dummy|<(?:[^<>]+|[^<>]*<)>|\$\{|%[A-Z_]+%)'
-            foreach ($m in [regex]::Matches($content, '(?m)^[ \t]*[\w.\[\]-]*(password|passwd|pwd|secret|ap[iİı][_-]?key|access[_-]?key|client[_-]?secret)[ \t]*[:=][ \t]*["'']?(?<v>[^\s"''#]{8,})', $ci)) {
-                if (-not [regex]::IsMatch($m.Value, $springPlaceholder, $ci) -and -not [regex]::IsMatch($m.Groups['v'].Value, $token, $ci)) {
+            $springPlaceholder = '(changeme|changeit|^change[_-](?:me|it)(?:[_-][\w-]*)?$|^replace[_-]?(?:me|with)|placeholder|your[_-]|your[\w-]*?(?:key|secret|password|token|here)|example|dummy|redacted|<(?:[^<>]+|[^<>]*<)>|\$\{|%[A-Z_]+%|^(?:disabled|undefined|not[_-]?(?:set|configured))$)'
+            $springSeparator = if ($springProperties) { '(?:[ \t]*[:=]|[ \t]+(?=[^ \t\r\n:=]))' } else { '[ \t]*[:=]' }
+            $springKey = '(?m)^(?<!\\\r?\n)(?>[ \t]*(?:-[ \t]+)*)[\w.\[\]-]*(?:password|passwd|pwd|secret(?:[_-]?key)?|ap[iİı][_-]?key|access[_-]?key|client[_-]?secret)' + $springSeparator +
+                '(?![ \t]*(?<oq>["'']?)\$\{[^{}:\r\n]*\}\k<oq>[ \t]*(?:#[^\r\n]*)?\r?$)(?=[ \t]*[^ \t\r\n][^\r\n]{7})(?<rest>[^\r\n]*)'
+            $springHit = $false
+            foreach ($m in [regex]::Matches($content, $springKey, $ci)) {
+                $rest = $m.Groups['rest'].Value
+                $quoted = [regex]::Match($rest, '^[ \t]*(?:"(?<q>(?:[^"\\]|\\.)*)"|''(?<q>(?:[^'']|'''')*)'')')
+                $value = if ($quoted.Success) { $quoted.Groups['q'].Value } else { ([regex]::Replace($rest, '[ \t]#.*$', '')).Trim() }
+                $literals = if ($value.Contains('${')) { [regex]::Matches($value, '\$\{[^{}:]*:(?<d>[^{}]*)\}') } else { , $value }
+                foreach ($literal in $literals) {
+                    $candidate = if ($literal -is [string]) { $literal } else { $literal.Groups['d'].Value.Trim() }
+                    if (-not [regex]::IsMatch($candidate, '^[a-z]{4}(?: [a-z]{4}){3}$')) { $candidate = ($candidate -split '\s', 2)[0] }
+                    if ($candidate.Length -ge 8 -and -not [regex]::IsMatch($candidate, $springPlaceholder, $ci) -and
+                        -not [regex]::IsMatch($candidate, $token, $ci) -and -not [regex]::IsMatch($candidate, $springSealed, $ci)) { $springHit = $true; break }
+                }
+                if ($springHit) {
                     $reasons += 'assigns a hardcoded credential in Spring configuration — reference an environment variable or vault through a ${...} placeholder'
                     break
                 }
             }
+        }
+        # JDBC credentials (Java edition), read in a .java file and, for a JDBC URL, in Spring configuration under any key
+        # (spring.datasource.url=jdbc:...). A JDBC URL is the run from "jdbc:" to a blank, quote, backtick or angle bracket,
+        # read once; in it a password is: a value of 4 or more characters after ?, &, ; or : and password= or pwd= (H2's
+        # ;PASSWORD=sa is shorter), the password of a user:password@ right after "jdbc:<subprotocol>://" (MySQL), or of
+        # Oracle's "jdbc:oracle:thin:user/password@". In a .java file also: a quoted literal of 8 or more characters passed
+        # alone to a setter whose name ends in a credential name (setPassword, setKeyStorePassword, setClientSecret,
+        # setSecretKey), judged as a keyed value; and the third argument of getConnection(url, user, "...") when it is a
+        # literal of 4 or more characters (a two-argument getConnection is not read: other APIs use that shape). A JDBC URL's
+        # and getConnection's password are judged alone, as a quoted URL's: none that opens with $, <, % or @ or is {0} (a
+        # placeholder, a variable, a format specifier, a filtered value) is read, and none is a secret that is a placeholder
+        # word or token, only illustrates (pass, password, secret) or repeats the user name. SQL Server's {...} quoting of a
+        # password=value is read as a value.
+        if (($javaSource -or $springConfig) -and -not $credentialHit -and -not $tooManyValues) {
+            $javaHit = $false
+            if ($content.IndexOf('jdbc:', $ordinalIgnoreCase) -ge 0) {
+                $jdbcCredential = '[?&;:](?:password|pwd)=(?![$<%@]|\{\d*\})(?<strict>)(?<v>[^&;]{4,})' +
+                    '|^jdbc:(?:[\w.+-]{1,30}:){1,4}//(?>(?<u>[^/:@?#;&]+)):(?![${<%])(?<strict>)(?<v>[^/@?#;&]+)@' +
+                    '|^jdbc:oracle:(?:thin|oci8?):(?>(?<u>[^/:@?#;&]+))/(?![${<%])(?<strict>)(?<v>[^/@?#;&]+)@'
+                foreach ($url in [regex]::Matches($content, '(?<![\w.+-])jdbc:[^\s"''`<>]+', $ci)) {
+                    foreach ($m in [regex]::Matches($url.Value, $jdbcCredential, $ci)) {
+                        if (Test-CredentialMatch $m $url.Index) { $javaHit = $true; break }
+                        if ($tooManyValues) { break }
+                    }
+                    if ($javaHit -or $tooManyValues) { break }
+                }
+            }
+            if ($javaSource -and -not $javaHit -and -not $tooManyValues) {
+                $javaCall = '\bset[A-Za-z0-9_]*?(?:password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|client[_-]?secret)\s*\(\s*"(?<v>[^"\r\n]{8,})"\s*\)' +
+                    '|\bgetConnection\s*\((?>\s*)(?>' + $ncArg + '{0,200}),\s*(?:"(?<u>[^"\r\n]{0,200})"(?=\s*,)|(?>' + $ncArg + '{0,200}))\s*,\s*"(?<strict>)(?<v>[^"\r\n]{4,})"\s*\)'
+                foreach ($m in [regex]::Matches($content, $javaCall, $ci)) {
+                    if (Test-CredentialMatch $m 0) { $javaHit = $true; break }
+                    if ($tooManyValues) { break }
+                }
+            }
+            if ($javaHit) { $reasons += 'passes a hardcoded credential (a JDBC URL password, or a literal given to a credential setter or to getConnection) — move it to env vars / a vault' }
+            elseif ($tooManyValues) { $reasons += "holds more than $maxCredentialMatches credential-shaped values, too many to check inside the hook's time limit; write it in parts of fewer values" }
         }
         $scanCache[$credKey] = @($reasons | Select-Object -Skip $credStart)
     }
