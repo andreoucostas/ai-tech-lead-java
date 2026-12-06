@@ -540,6 +540,16 @@ $GuardCases = @(
     @{ n='setter given a mask word (allow)'; f='src/main/java/com/acme/UserDto.java'; c='copy.setPassword("PROTECTED");'; block=$false }
     @{ n='setter given a property key (allow)'; f='src/main/java/com/acme/JwtConfig.java'; c='props.setSecretKey("jwt.secret.key");'; block=$false }
     @{ n='setter given the JDK trust-store default changeit (allow)'; f='src/main/java/com/acme/Tls.java'; c='ssl.setTrustStorePassword("changeit");'; block=$false }
+    # Found by a second fresh attack, on the fixes above. A password= that cannot be read hides no later literal; SQL
+    # Server reads ;, & and }} (a "}") inside {...}; a property key's words may be camelCase, never a number.
+    @{ n='JDBC URL literal after a password=%s'; f='src/main/java/com/acme/Db.java'; c="String url = `"jdbc:mysql://db/app?user=svc&password=%s&pwd=$sqlPassword`";"; block=$true }
+    @{ n='JDBC URL literal after user info and a pwd=@x'; f='src/main/java/com/acme/Db.java'; c="String url = `"jdbc:mysql://svc:changeme@db/app?pwd=@x&password=$sqlPassword`";"; block=$true }
+    @{ n='SQL Server {...} password holding a ;'; f='src/main/java/com/acme/Db.java'; c='String url = "jdbc:sqlserver://db;user=svc;password={Pr0d;Secret!}";'; block=$true }
+    @{ n='SQL Server {...} password holding an escaped }}'; f='src/main/resources/application.properties'; c='spring.datasource.url=jdbc:sqlserver://db;user=svc;password={Zq7}}Kp2mW9}'; block=$true }
+    @{ n='setter given a dotted literal with a number'; f='src/main/java/com/acme/Db.java'; c='ds.setPassword("summer.2024");'; block=$true }
+    @{ n='Spring "Your...Value" placeholder over 40 characters (allow)'; f='src/main/resources/application.yml'; c='client-secret: YourAzureActiveDirectoryApplicationRegistrationClientSecretValue'; block=$false }
+    @{ n='Spring ${sm://...} secret-manager reference (allow)'; f='src/main/resources/application.properties'; c='spring.datasource.password=${sm://db-password}'; block=$false }
+    @{ n='setter given a camelCase property key (allow)'; f='src/main/java/com/acme/JwtConfig.java'; c='props.setSecretKey("app.security.jwtSecret");'; block=$false }
 )
 
 # The edit events of the two surfaces, for the cases that carry o: Claude Code's Edit (file_path, old_string, new_string)

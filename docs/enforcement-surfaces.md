@@ -280,12 +280,14 @@ organization enforces.
 > `DriverManager.getConnection`, or a string assigned to a variable); a JDBC URL's password, in a
 > `.java` file or anywhere in a Spring file below (`spring.datasource.url=jdbc:…`): a `password=` or
 > `pwd=` value of 4 or more characters after `?`, `&`, `;` or `:`, the `user:password@` of
-> `"jdbc:mysql://svc:…@db/app"`, or Oracle's `jdbc:oracle:thin:svc/…@` (SQL Server's
-> `password={…}` is read inside its braces); in a `.java` file, a quoted literal of 8 or more
+> `"jdbc:mysql://svc:…@db/app"`, or Oracle's `jdbc:oracle:thin:svc/…@` (each `password=` and `pwd=`
+> in a URL is read; SQL Server's `password={…}` is read inside its braces as SQL Server reads it: `;`,
+> `&` and `{` belong to the value, `}}` is a `}`, up to 128 characters); in a `.java` file, a quoted literal of 8 or more
 > characters with no blank passed alone to a setter whose name ends in one of those names
 > (`ds.setPassword("…")`, `setKeyStorePassword`, `setSecretKey`), unless it is the JDK's published
 > trust-store default `changeit`, a mask word (`PROTECTED`, `[MASKED]`, `hidden`, `redacted`) or a
-> lower-case property key (`jwt.secret.key`), and a literal third argument of 4 or more characters to
+> property key (`jwt.secret.key`, `app.security.jwtSecret`: dotted words that each open with a
+> lower-case letter), and a literal third argument of 4 or more characters to
 > `DriverManager.getConnection(url, "svc", "…")`, or to a `getConnection` whose first argument is a
 > `"jdbc:…"` literal; and, in a Spring `application*` or
 > `bootstrap*` `.properties`, `.yml` or `.yaml` file, a quoted or unquoted value of 8 or more
@@ -293,7 +295,8 @@ organization enforces.
 > (`spring.datasource.password=…`, `password: …`, a YAML list item `- password: …`, a `.properties`
 > key and value separated by blanks), and the literal default of a placeholder
 > (`${DB_PASSWORD:…}`, though not a default that is itself an environment variable's name, as in
-> `${env:DB_PASSWORD}`); such a value is read up to its first blank (a Google app password written
+> `${env:DB_PASSWORD}`, or that opens with `//`, as in a secret-manager reference
+> `${sm://db-password}`); such a value is read up to its first blank (a Google app password written
 > in four groups of four letters is read whole) and may hold `#` and quotes (a blank and `#` start a
 > comment), and a SpEL expression (`#{…}`) is not a literal. A `.properties` line that continues the
 > one before it (which ends in an unescaped `\` and is no comment) is not a key; in YAML a `\` ends
@@ -365,14 +368,18 @@ organization enforces.
 > hardcoded passwords are low-entropy and it blocks hashes and GUIDs. **False blocks:** compact code
 > with no spaces between two literals (`u.Name="bob";u.Password=Hash(p);…`), and a message or SQL
 > text that is one piece of a longer string, such as a `Password=required;` message joined to an
-> `Email=required;` piece. In a `.java` file the guard also blocks `@Disabled`, `@Ignore` and
+> `Email=required;` piece; a JDBC URL template whose password hole is a name in braces other than
+> `password` (`password={dbPassword}`, read as SQL Server's quoting); a setter given a one-word
+> prompt or mask (`setPassword("EnterPassword")`, `"MASKED_VALUE"`); and a string that holds
+> `NOSONAR` after a `//` (not after a `:`) or a `/*` (`"//cdn.example.com/NOSONAR.js"`,
+> `println("/* NOSONAR */")`), read as a comment. In a `.java` file the guard also blocks `@Disabled`, `@Ignore` and
 > `@Test(enabled = false)`, `assertTrue(true)`-style tautologies, and analyzer silencing
 > (`NOSONAR` anywhere in a `//` comment or in a `/* */` comment on the line the `/*` opens, since
 > Sonar honours it in any comment; `// NOPMD`, `CHECKSTYLE:OFF`, `@SuppressFBWarnings`, and
 > `@SuppressWarnings` naming `all` or a PMD, Checkstyle or Sonar rule); a narrow
 > `@SuppressWarnings("unchecked")` passes. As the guard cannot tell a string from a comment, a
 > comment is read only up to a quote, and the `//` of a URL (`https://…`) opens none, so a `NOSONAR`
-> in a string passes. Not read: a `NOSONAR` on a later line of a block comment, after a quote in its
+> in a string passes unless a `//` or `/*` comes before it in that string. Not read: a `NOSONAR` on a later line of a block comment, after a quote in its
 > comment (`// "why" NOSONAR`), after a closed `/* */` inside a `//` comment, or in a `//` comment
 > that follows a `:` directly.
 >

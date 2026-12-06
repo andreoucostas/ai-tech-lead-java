@@ -38,14 +38,14 @@ edition's guard; none of them is new in 1.0.1.
   (`spring.cloud.aws.credentials.secret-key`), a `.properties` line whose key and value are separated by blanks, and a
   YAML list item (`- password: ...`). A placeholder word such as `example` now excuses only a value that holds it, not a
   key that does (`partner.example-api.password=...`). A SpEL value (`#{...}`), a lookup such as `${env:DB_PASSWORD}`
-  and a `.properties` line that continues the one before it still pass.
+  or `${sm://db-password}` and a `.properties` line that continues the one before it still pass.
 - **Encrypted, build-filtered and placeholder Spring values are no longer blocked.** A jasypt `ENC(...)` value, a Spring
   Cloud Config `{cipher}...` value and a Maven-filtered `@db.password@` value pass, quoted or not, and so do placeholder
   words such as `yoursecret`, `change_me` and `[REDACTED]`. In a survey of 1,057 real Spring configuration files from
   public repositories, every one the guard blocked before and now lets through holds only such values.
 - **`NOSONAR` is blocked wherever Sonar honours it.** Sonar reads `NOSONAR` anywhere in a comment, so the guard now
   blocks a write that adds `// reviewed, NOSONAR` or `/* NOSONAR */`, not only `// NOSONAR`. One you keep unchanged
-  still passes, and so does a `NOSONAR` in a string (`"https://docs.example.com/rules#NOSONAR"`).
+  still passes, and so does a `NOSONAR` in a URL string (`"https://docs.example.com/rules#NOSONAR"`).
 - **Still not seen:** an edit that replaces only a Spring value, with its key outside the edit, and the other forms the
   "Left to CI secret scanning" list in `docs/enforcement-surfaces.md` names.
 

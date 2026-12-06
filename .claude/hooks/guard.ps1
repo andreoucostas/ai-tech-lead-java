@@ -1382,10 +1382,12 @@ foreach ($write in $writes) {
         # else the text before the first blank and "#" (u). A value with no blank and no "$" is then the literal itself
         # and takes one test; only one with a blank or a ${ takes the default and first-word steps. The placeholder,
         # token and sealed tests are one pattern. A 2 MB file of 150,000 placeholder lines (pwd: changeme) took 15 s,
-        # now 4 to 5 s, as before.
-        # "your...key" is bounded to 40 characters: unbounded, a 40 KB run of "your" was re-read from each one (20 s).
+        # now 4 to 5 s, as before. The blanks before the value are taken atomically: given back one at a time, each
+        # alternative re-read the rest of the line, so 20,000 blanks before a short value took 11 s.
+        # "your...key" is bounded to 100 characters: unbounded, a 40 KB run of "your" was re-read from each one (20 s).
+        # A default that opens with // is a secret-manager reference (${sm://db-password}), not a literal.
         if ($springConfig) {
-            $springPlaceholder = '(changeme|changeit|^change[_-](?:me|it)(?:[_-][\w-]*)?$|^replace[_-]?(?:me|with)|placeholder|your[_-]|your[\w-]{0,40}?(?:key|secret|password|token|here)|example|dummy|redacted|<(?:[^<>]+|[^<>]*<)>|\$\{|%[A-Z_]+%|^(?:disabled|undefined|not[_-]?(?:set|configured))$|^#\{)'
+            $springPlaceholder = '(changeme|changeit|^change[_-](?:me|it)(?:[_-][\w-]*)?$|^replace[_-]?(?:me|with)|placeholder|your[_-]|your[\w-]{0,100}?(?:key|secret|password|token|here)|example|dummy|redacted|<(?:[^<>]+|[^<>]*<)>|\$\{|%[A-Z_]+%|^(?:disabled|undefined|not[_-]?(?:set|configured))$|^#\{)'
             $springExcused = [regex]::new($springPlaceholder + '|' + $token + '|' + $springSealed, $ci)
             # The characters \s matches on one line, so IndexOfAny tells whether a value holds a blank without a regex.
             $springBlanks = [char[]](@(9, 11, 12, 32, 0x85, 0xA0, 0x1680) + (0x2000..0x200A) + @(0x2028, 0x2029, 0x202F, 0x205F, 0x3000))
@@ -1397,7 +1399,7 @@ foreach ($write in $writes) {
             $springGmail = '[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}'
             $springKey = '(?m)^' + $springContinued + '(?>[ \t]*(?:-[ \t]+)*)[\w.\[\]-]*(?:password|passwd|pwd|secret(?:[_-]?key)?|ap[iİı][_-]?key|access[_-]?key|client[_-]?secret)' + $springSeparator +
                 '(?![ \t]*(?<oq>["'']?)\$\{[^{}:\r\n]*\}\k<oq>[ \t]*(?:#[^\r\n]*)?\r?$)' +
-                '(?=[^\S\r\n]*(?:["''][^\r\n]{7}|(?!(?:(?![ \t]#)[^\r\n])*\$\{)(?:[^\s"''][^\s]{7}|' + $springGmail + ')|[^\r\n]*?\$\{[^{}:\r\n]*:[^\S\r\n]*(?:[^\s{}]{8}|' + $springGmail + ')))' +
+                '(?=(?>[^\S\r\n]*)(?:["''][^\r\n]{7}|(?!(?:(?![ \t]#)[^\r\n])*\$\{)(?:[^\s"''][^\s]{7}|' + $springGmail + ')|[^\r\n]*?\$\{[^{}:\r\n]*:[^\S\r\n]*(?:[^\s{}]{8}|' + $springGmail + ')))' +
                 '(?:[ \t]*(?:"(?<q>(?:[^"\\\r\n]|\\[^\r\n])*)"|''(?<q>(?:[^''\r\n]|'''')*)'')|(?<u>(?:(?![ \t]#)[^\r\n])*))'
             $springHit = $false
             foreach ($m in [regex]::Matches($content, $springKey, $ci)) {
@@ -1415,7 +1417,7 @@ foreach ($write in $writes) {
                         $candidate = ($candidate -split '\s', 2)[0]
                         if ($candidate.Length -lt 8) { continue }
                     }
-                    if (-not $springExcused.IsMatch($candidate) -and -not ($fromDefault -and $candidate -cmatch '^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$')) { $springHit = $true; break }
+                    if (-not $springExcused.IsMatch($candidate) -and -not ($fromDefault -and ($candidate -cmatch '^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$' -or $candidate.StartsWith('//', $ordinal)))) { $springHit = $true; break }
                 }
                 if ($springHit) { break }
             }
@@ -1428,23 +1430,28 @@ foreach ($write in $writes) {
         # Oracle's "jdbc:oracle:thin:user/password@". In a .java file also: a quoted literal of 8 or more characters with no
         # blank passed alone to a setter whose name ends in a credential name (setPassword, setKeyStorePassword,
         # setClientSecret, setSecretKey), judged as a keyed value, unless it is the JDK's published trust-store default
-        # changeit, a mask word (PROTECTED, [MASKED], hidden, redacted, removed, obfuscated, sanitized) or a lower-case
-        # property key (jwt.secret.key); and the third argument of DriverManager.getConnection(url, user, "...") (or of a
-        # getConnection whose first argument is a "jdbc:..." literal) when it is a literal of 4 or more characters: other
+        # changeit, a mask word (PROTECTED, [MASKED], hidden, redacted, removed, obfuscated, sanitized) or a property key
+        # (jwt.secret.key, app.security.jwtSecret: dotted words that each open with a lower-case letter); and the third
+        # argument of DriverManager.getConnection(url, user, "...") (or of a getConnection whose first argument is a
+        # "jdbc:..." literal) when it is a literal of 4 or more characters: other
         # APIs share the getConnection name and shape (pool.getConnection(tenant, region, "readonly")), and a two-argument
         # getConnection is not read at all. A JDBC URL's and getConnection's password are judged alone, as a quoted URL's:
         # none that opens with $, <, %, @ or #{ (a placeholder, a variable, a format specifier, a filtered value, a SpEL
         # expression) or is a {0} hole is read, and none is a secret that is a placeholder word or token, only illustrates
         # (pass, password, secret) or repeats the user name. SQL Server's {...} quoting of a password=value is read as the
-        # value inside it, so {%s} and {password} are judged as %s and password. One pattern reads every URL in one pass
+        # value inside it, as SQL Server reads it (";", "&" and "{" belong to it, "}}" is a "}"; up to 128 characters, its
+        # longest password), so {%s} and {password} are judged as %s and password. One pattern reads every URL in one pass
         # and returns only its credential values (a \G match resumes in the URL a match ended in), so a write of 300,000
-        # URLs is not read one URL at a time; each run stops at a nested "jdbc:", where a match can start again.
+        # URLs is not read one URL at a time; each run stops at a nested "jdbc:", where a match can start again, and at
+        # the next password= or pwd= whose value can be read, so one that cannot (password=%s) hides no later literal.
         if (($javaSource -or $springConfig) -and -not $credentialHit -and -not $tooManyValues) {
             $javaHit = $false
             if ($content.IndexOf('jdbc:', $ordinalIgnoreCase) -ge 0) {
                 $jdbcEnd = '\s"''`<>'
-                $jdbcQuery = '(?>(?:(?![?&;:](?:password|pwd)=|(?<![\w.+-])jdbc:)[^' + $jdbcEnd + '])*)[?&;:](?:password|pwd)=' +
-                    '(?:\{(?![$<%@]|#\{|\d*\})(?<strict>)(?<v>[^{}&;' + $jdbcEnd + ']{4,})\}|(?![$<%@{]|#\{)(?<strict>)(?<v>[^&;' + $jdbcEnd + ']{4,}))'
+                $jdbcBraced = '\{(?![$<%@]|#\{|\d*\})(?>(?:[^}' + $jdbcEnd + ']|\}\}){4,128})\}'
+                $jdbcPlain = '(?![$<%@{]|#\{)[^&;' + $jdbcEnd + ']{4}'
+                $jdbcQuery = '(?>(?:(?![?&;:](?:password|pwd)=(?:' + $jdbcBraced + '|' + $jdbcPlain + ')|(?<![\w.+-])jdbc:)[^' + $jdbcEnd + '])*)[?&;:](?:password|pwd)=' +
+                    '(?:\{(?![$<%@]|#\{|\d*\})(?<strict>)(?<v>(?>(?:[^}' + $jdbcEnd + ']|\}\}){4,128}))\}|(?![$<%@{]|#\{)(?<strict>)(?<v>[^&;' + $jdbcEnd + ']{4,}))'
                 $jdbcCredential = '(?<![\w.+-])jdbc(?=:)(?::(?:[\w.+-]{1,30}:){1,4}//(?>(?<u>[^/:@?#;&' + $jdbcEnd + ']+)):(?![${<%])(?<strict>)(?<v>(?>[^/@?#;&' + $jdbcEnd + ']+))@' +
                     '|:oracle:(?:thin|oci8?):(?>(?<u>[^/:@?#;&' + $jdbcEnd + ']+))/(?![${<%])(?<strict>)(?<v>(?>[^/@?#;&' + $jdbcEnd + ']+))@' +
                     '|' + $jdbcQuery + ')|\G(?!\A)' + $jdbcQuery
@@ -1454,7 +1461,7 @@ foreach ($write in $writes) {
                 }
             }
             if ($javaSource -and -not $javaHit -and -not $tooManyValues) {
-                $setterExcused = '(?:changeit|[^\w"]*(?:protected|masked|hidden|redacted|removed|obfuscated|sanitized)[^\w"]*|(?-i:[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+))"'
+                $setterExcused = '(?:changeit|[^\w"]*(?:protected|masked|hidden|redacted|removed|obfuscated|sanitized)[^\w"]*|(?-i:[a-z][A-Za-z0-9-]*(?:\.[a-z][A-Za-z0-9-]*)+))"'
                 $javaCall = '\bset[A-Za-z0-9_]*?(?:password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|client[_-]?secret)\s*\(\s*"(?!' + $setterExcused + ')(?<v>[^"\s]{8,})"\s*\)' +
                     '|(?:\bDriverManager\s*\.\s*getConnection\s*\((?>\s*)|\bgetConnection\s*\((?>\s*)(?="jdbc:))(?>' + $ncArg + '{0,200}),\s*(?:"(?<u>[^"\r\n]{0,200})"(?=\s*,)|(?>' + $ncArg + '{0,200}))\s*,\s*"(?<strict>)(?<v>[^"\r\n]{4,})"\s*\)'
                 foreach ($m in [regex]::Matches($content, $javaCall, $ci)) {

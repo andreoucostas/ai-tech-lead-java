@@ -100,6 +100,7 @@ $formStallCases = @(
     @{ n = '15000 quoted URLs with a user and an empty password';                       f = 'src/Foo.cs'; c = ('"http://aaaaaaaa:' * 15000); exit = 0 }
     @{ n = '20000 literals that open with ; and hold no password pair, beside one pair';    f = 'src/Foo.cs'; c = ('var q = "SET Password=ab"; ' + ('"; aaaaaaaaa' * 20000)); exit = 0 }
     @{ n = 'a Spring credential value of 60000 repetitions of "your"';                   f = 'src/main/resources/application.yml'; c = ('pwd: ' + ('your' * 60000)); exit = 2 }
+    @{ n = 'a Spring password key followed by 250000 blanks';                            f = 'src/main/resources/application.yml'; c = ('password:' + (' ' * 250000) + 'x'); exit = 0 }
 )
 foreach ($stall in $formStallCases) {
     It "guard: $($stall.n) is decided inside 5 s" {
