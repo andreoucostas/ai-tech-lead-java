@@ -280,23 +280,30 @@ organization enforces.
 > `DriverManager.getConnection`, or a string assigned to a variable); a JDBC URL's password, in a
 > `.java` file or anywhere in a Spring file below (`spring.datasource.url=jdbc:…`): a `password=` or
 > `pwd=` value of 4 or more characters after `?`, `&`, `;` or `:`, the `user:password@` of
-> `"jdbc:mysql://svc:…@db/app"`, or Oracle's `jdbc:oracle:thin:svc/…@`; in a `.java` file, a quoted
-> literal of 8 or more characters passed alone to a setter whose name ends in one of those names
-> (`ds.setPassword("…")`, `setKeyStorePassword`, `setSecretKey`), and a literal third argument of 4
-> or more characters to `getConnection(url, "svc", "…")`; and, in a Spring `application*` or
+> `"jdbc:mysql://svc:…@db/app"`, or Oracle's `jdbc:oracle:thin:svc/…@` (SQL Server's
+> `password={…}` is read inside its braces); in a `.java` file, a quoted literal of 8 or more
+> characters with no blank passed alone to a setter whose name ends in one of those names
+> (`ds.setPassword("…")`, `setKeyStorePassword`, `setSecretKey`), unless it is the JDK's published
+> trust-store default `changeit`, a mask word (`PROTECTED`, `[MASKED]`, `hidden`, `redacted`) or a
+> lower-case property key (`jwt.secret.key`), and a literal third argument of 4 or more characters to
+> `DriverManager.getConnection(url, "svc", "…")`, or to a `getConnection` whose first argument is a
+> `"jdbc:…"` literal; and, in a Spring `application*` or
 > `bootstrap*` `.properties`, `.yml` or `.yaml` file, a quoted or unquoted value of 8 or more
 > characters under a key ending in one of those names or in `secret-key`
 > (`spring.datasource.password=…`, `password: …`, a YAML list item `- password: …`, a `.properties`
 > key and value separated by blanks), and the literal default of a placeholder
-> (`${DB_PASSWORD:…}`); such a value is read up to its first blank (a Google app password written
+> (`${DB_PASSWORD:…}`, though not a default that is itself an environment variable's name, as in
+> `${env:DB_PASSWORD}`); such a value is read up to its first blank (a Google app password written
 > in four groups of four letters is read whole) and may hold `#` and quotes (a blank and `#` start a
-> comment). Every match, and every password inside a matched connection string, is checked. A
+> comment), and a SpEL expression (`#{…}`) is not a literal. A `.properties` line that continues the
+> one before it (which ends in an unescaped `\` and is no comment) is not a key; in YAML a `\` ends
+> nothing. Every match, and every password inside a matched connection string, is checked. A
 > placeholder word such as `<from-vault>`, `changeme`, `example` or `${VAR}` (in Spring
 > configuration also `changeit`, `yoursecret` or `YourKeyHere`, `redacted`, a value that opens with
 > `change_me`, `change-me` or `replace-with`, and `disabled` or `undefined` on its own) anywhere in
 > the matched text excuses it (for a URL, a JDBC URL and `getConnection`, only in the
 > password itself, which is also excused when it only illustrates or repeats the user name, as
-> above, or opens with `$`, `<`, `%` or `@` or is a `{0}` hole; in Spring configuration, only in the
+> above, or opens with `$`, `<`, `%`, `@` or `#{` or is a `{0}` hole; in Spring configuration, only in the
 > value); a release-pipeline token such as `#{X}#`, `__X__` or `$(X)` excuses only a value that is
 > exactly the token. In Spring configuration a jasypt `ENC(…)`, a Spring Cloud Config `{cipher}…` or
 > a Maven-filtered `@db.password@` value, quoted or not, is not a literal. A connection string with
@@ -322,11 +329,17 @@ organization enforces.
 > formats above; an XML property such as `<property name="password" value="…"/>`
 > (`persistence.xml`, `hibernate.cfg.xml`); a named value shorter than 8 characters; a Spring value
 > that an edit replaces on its own, its key outside the edit (the edit caveat above), the text of a
-> Spring value outside its `${…}` placeholders, and a Spring value's words after its first blank; a JDBC URL in any other file, a JDBC key other
-> than `password` or `pwd` (`sslpassword=`), and a JDBC URL split by `+`; a
+> Spring value outside its `${…}` placeholders, and a Spring value's words after its first blank; a
+> YAML key in quotes (`"password": …`), a value after a YAML anchor (`password: &pw …`) and a YAML
+> flow map (`{username: svc, password: …}`); a JDBC URL in any other file, a JDBC key other
+> than `password` or `pwd` (`sslpassword=`), a JDBC URL split by `+`, and a JDBC password that is a
+> `${NAME:…}` default; a
 > literal passed to a builder or a constructor (`.password("…")`, `new PasswordAuthentication("svc",
-> "…")`) or as `"…".toCharArray()`, a setter literal shorter than 8 characters, and a two-argument
-> `dataSource.getConnection("svc", "…")` (other APIs share that shape); a `Map` or
+> "…")`) or as `"…".toCharArray()`, a setter literal shorter than 8 characters or holding a blank,
+> a `getConnection` that is not `DriverManager`'s and whose first argument is no `"jdbc:…"` literal
+> (other APIs share that name and shape, as in `pool.getConnection(tenant, region, "readonly")`), a
+> `DriverManager.getConnection` whose URL argument nests calls more than one deep, and a two-argument
+> `dataSource.getConnection("svc", "…")`; a `Map` or
 > `Properties` entry such as `props.put("password", "…")`; a ternary fallback (`… : "…"`); a
 > connection string inside a Java text block, and any that spans lines; a Redis `,password=`
 > pair; `String.join(";", …)` and a piece added by `.add(`; a piece joined to a neighbour that holds no
@@ -346,7 +359,9 @@ organization enforces.
 > TypeScript spellings this page does not list), and this edition's own forms (the JDBC URL, setter,
 > `getConnection` and Spring checks) on 2,062 real Java and Spring files from public repositories
 > (1,005 `.java` files that use JDBC, a credential setter or `NOSONAR`, and 1,057 Spring files), where
-> every write they newly block holds a literal credential. A generic high-entropy rule was rejected because
+> every write their first version newly blocked held a literal credential; a review then narrowed
+> them (the `getConnection`, setter and `NOSONAR` reading, and the passes for SpEL and lookups), which
+> lets more through and was not surveyed again. A generic high-entropy rule was rejected because
 > hardcoded passwords are low-entropy and it blocks hashes and GUIDs. **False blocks:** compact code
 > with no spaces between two literals (`u.Name="bob";u.Password=Hash(p);…`), and a message or SQL
 > text that is one piece of a longer string, such as a `Password=required;` message joined to an
@@ -355,7 +370,11 @@ organization enforces.
 > (`NOSONAR` anywhere in a `//` comment or in a `/* */` comment on the line the `/*` opens, since
 > Sonar honours it in any comment; `// NOPMD`, `CHECKSTYLE:OFF`, `@SuppressFBWarnings`, and
 > `@SuppressWarnings` naming `all` or a PMD, Checkstyle or Sonar rule); a narrow
-> `@SuppressWarnings("unchecked")` passes. A `NOSONAR` on a later line of a block comment is not read.
+> `@SuppressWarnings("unchecked")` passes. As the guard cannot tell a string from a comment, a
+> comment is read only up to a quote, and the `//` of a URL (`https://…`) opens none, so a `NOSONAR`
+> in a string passes. Not read: a `NOSONAR` on a later line of a block comment, after a quote in its
+> comment (`// "why" NOSONAR`), after a closed `/* */` inside a `//` comment, or in a `//` comment
+> that follows a `:` directly.
 >
 > **Team waiver:** a path listed in `.claude/guard-allowlist.txt` skips the key-format and credential checks (a real secret written there passes), not the suppression and test checks; every agent write to that file, an empty edit, a patch deletion and an 8.3 short name included, is blocked, so your team edits it by hand and reviews it in a pull request (a shell command that edits it is not seen).
 >

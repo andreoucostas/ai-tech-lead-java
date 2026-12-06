@@ -26,23 +26,26 @@ edition's guard; none of them is new in 1.0.1.
   `jdbc:oracle:thin:app/...@...`), a literal passed to a credential setter (`ds.setPassword("...")`,
   `setKeyStorePassword`, `setClientSecret`), and a literal password passed to `DriverManager.getConnection(url, "app",
   "...")`. A JDBC URL password in Spring configuration (`spring.datasource.url=jdbc:...?password=...`) is blocked too.
-  A placeholder, a variable, a format specifier such as `%s`, an empty password and one that repeats the user name
-  still pass. In a survey of 1,005 real Java files from public repositories that use JDBC or a credential setter, 163
-  are newly blocked, each for a literal credential, and none is newly let through.
+  A placeholder, a variable, a format specifier such as `%s` or `{%s}`, a SpEL expression, an empty password and one
+  that repeats the user name still pass, and so do a setter given a prompt (`"Enter password"`), a mask word
+  (`"PROTECTED"`), a property key or the JDK's default `changeit`, and other APIs' `getConnection` methods. In a survey
+  of 1,005 real Java files from public repositories that use JDBC or a credential setter, every file it newly blocks
+  holds a literal credential.
 - **The Spring configuration check reads values as Spring does.** In `application*` and `bootstrap*` `.properties`,
   `.yml` and `.yaml` files it now also blocks a literal that holds `#` or a quote, a `${DB_PASSWORD:...}` placeholder
   whose default is a literal (`${DB_PASSWORD:postgres}`, `${JWT_SECRET:some-dev-secret}`), a Google app password written
   in four groups (`spring.mail.password=abcd efgh ijkl mnop`), a key ending in `secret-key`
   (`spring.cloud.aws.credentials.secret-key`), a `.properties` line whose key and value are separated by blanks, and a
   YAML list item (`- password: ...`). A placeholder word such as `example` now excuses only a value that holds it, not a
-  key that does (`partner.example-api.password=...`).
+  key that does (`partner.example-api.password=...`). A SpEL value (`#{...}`), a lookup such as `${env:DB_PASSWORD}`
+  and a `.properties` line that continues the one before it still pass.
 - **Encrypted, build-filtered and placeholder Spring values are no longer blocked.** A jasypt `ENC(...)` value, a Spring
   Cloud Config `{cipher}...` value and a Maven-filtered `@db.password@` value pass, quoted or not, and so do placeholder
   words such as `yoursecret`, `change_me` and `[REDACTED]`. In a survey of 1,057 real Spring configuration files from
-  public repositories, 104 that the guard blocked before now pass, every one for one of these values.
+  public repositories, every one the guard blocked before and now lets through holds only such values.
 - **`NOSONAR` is blocked wherever Sonar honours it.** Sonar reads `NOSONAR` anywhere in a comment, so the guard now
   blocks a write that adds `// reviewed, NOSONAR` or `/* NOSONAR */`, not only `// NOSONAR`. One you keep unchanged
-  still passes.
+  still passes, and so does a `NOSONAR` in a string (`"https://docs.example.com/rules#NOSONAR"`).
 - **Still not seen:** an edit that replaces only a Spring value, with its key outside the edit, and the other forms the
   "Left to CI secret scanning" list in `docs/enforcement-surfaces.md` names.
 

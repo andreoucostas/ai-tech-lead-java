@@ -517,6 +517,29 @@ $GuardCases = @(
     @{ n='java NOSONAR outside a comment (allow)'; f='src/main/java/com/acme/Foo.java'; c='private static final String MARKER = "NOSONAR";'; block=$false }
     @{ n='edit keeps an existing // reviewed, NOSONAR (allow)'; f='src/main/java/Foo.java'; o='int x = compute(); // reviewed, NOSONAR'; c='int x = compute(1); // reviewed, NOSONAR'; block=$false }
     @{ n='edit keeps an existing /* NOSONAR */ (allow)'; f='src/main/java/Foo.java'; o='int x = compute(); /* NOSONAR */'; c='int x = compute(1); /* NOSONAR */'; block=$false }
+    # Found by a fresh attack on the first version of these checks. A "\" ends a .properties line that continues only when
+    # it is not escaped and the line is no comment, and it means nothing in YAML.
+    @{ n='Spring password after a .properties line ending in an escaped backslash'; f='src/main/resources/application.properties'; c="app.dir=C:\\data\\`nspring.datasource.password=$sqlPassword"; block=$true }
+    @{ n='Spring password after a .properties comment ending in a backslash'; f='src/main/resources/application.properties'; c="# data lives in C:\data\`nspring.datasource.password=$sqlPassword"; block=$true }
+    @{ n='Spring YAML password after a line ending in a backslash'; f='src/main/resources/application.yml'; c="app:`n  log-dir: C:\logs\`n  password: $sqlPassword"; block=$true }
+    @{ n='getConnection whose first argument is a jdbc: literal'; f='src/main/java/com/acme/Db.java'; c="Connection c = getConnection(`"jdbc:h2:mem:app`", `"app`", `"$sqlPassword`");"; block=$true }
+    # A // or /* inside a string, or a URL's //, opens no comment; other getConnection APIs, templates, SpEL, a lookup's
+    # variable name, and prompts, masks, property keys or the JDK's changeit given to a setter are no literal credential.
+    @{ n='edit keeps a /* NOSONAR */ while it changes a URL before it (allow)'; f='src/main/java/com/acme/Api.java'; o='String body = rest.getForObject("http://svc/orders", String.class); /* NOSONAR */'; c='String body = rest.getForObject("http://svc/invoices", String.class); /* NOSONAR */'; block=$false }
+    @{ n='NOSONAR at the end of a URL string (allow)'; f='src/main/java/com/acme/Foo.java'; c='String help = "https://docs.acme.io/quality#NOSONAR";'; block=$false }
+    @{ n='a "//" string then a "NOSONAR" string (allow)'; f='src/main/java/com/acme/Foo.java'; c='if (line.startsWith("//") && line.contains("NOSONAR")) { count++; }'; block=$false }
+    @{ n='a "src/*" string then a NOSONAR_COUNT name (allow)'; f='src/main/java/com/acme/Foo.java'; c='String g = "src/*"; int NOSONAR_COUNT = 0;'; block=$false }
+    @{ n='another API''s three-argument getConnection (allow)'; f='src/main/java/com/acme/Db.java'; c='Connection c = pool.getConnection(tenant, region, "readonly");'; block=$false }
+    @{ n='a JNDI helper''s getConnection with literal names (allow)'; f='src/main/java/com/acme/Db.java'; c='Connection c = JndiHelper.getConnection(ctx, "java:comp/env", "jdbc/appDS");'; block=$false }
+    @{ n='SQL Server JDBC URL with a {%s} password (allow)'; f='src/main/java/com/acme/Db.java'; c='String url = String.format("jdbc:sqlserver://%s;user=%s;password={%s}", host, user, pw);'; block=$false }
+    @{ n='JDBC URL template with a {password} hole (allow)'; f='src/main/java/com/acme/Db.java'; c='String t = "jdbc:mysql://{host}:{port}/{db}?user={user}&password={password}";'; block=$false }
+    @{ n='Spring SpEL password (allow)'; f='src/main/resources/application.properties'; c="spring.datasource.password=#{systemEnvironment['DB_PASSWORD']}"; block=$false }
+    @{ n='SpEL password in a JDBC URL (allow)'; f='src/main/java/com/acme/Db.java'; c='@Value("jdbc:mysql://db/app?password=#{systemProperties[db.pw]}") String url;'; block=$false }
+    @{ n='Spring ${env:NAME} lookup (allow)'; f='src/main/resources/application.yml'; c="spring:`n  datasource:`n    password: `${env:DB_PASSWORD}"; block=$false }
+    @{ n='setter given a prompt that holds a blank (allow)'; f='src/main/java/com/acme/Form.java'; c='field.setPassword("Enter password");'; block=$false }
+    @{ n='setter given a mask word (allow)'; f='src/main/java/com/acme/UserDto.java'; c='copy.setPassword("PROTECTED");'; block=$false }
+    @{ n='setter given a property key (allow)'; f='src/main/java/com/acme/JwtConfig.java'; c='props.setSecretKey("jwt.secret.key");'; block=$false }
+    @{ n='setter given the JDK trust-store default changeit (allow)'; f='src/main/java/com/acme/Tls.java'; c='ssl.setTrustStorePassword("changeit");'; block=$false }
 )
 
 # The edit events of the two surfaces, for the cases that carry o: Claude Code's Edit (file_path, old_string, new_string)
